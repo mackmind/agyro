@@ -1,0 +1,1429 @@
+// smart-hybrid-router: zero-dependency MCP stdio server (newline-delimited JSON-RPC 2.0) + MCP App UI.
+import fs from 'node:fs';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import os from 'node:os';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { loadConfig, saveConfig, selectRoutes, TIER_NAMES, routeFamily, isProtectedPath, isImagePath, probeTcpPort, resolveAcpEngine, redactSecrets, secretValuesForConfig } from './config-loader.mjs';
+import { runAcp, resumeAcpSession, cancelPausedSession, shutdownAllSessions, pausedSessions, probeAcpHandshake, PERMISSION_POLICIES } from './acp-client.mjs';
+import { callRest } from './rest-client.mjs';
+import { recallSharedMemory, MEMORY_CAPTURE_INSTRUCTIONS, extractMemoryCandidates, dedupCandidates, rememberApprovedCandidates, resolveMnemonBin } from './memory-bridge.mjs';
+import { runQualityGate, getChangedFiles } from './quality-gate.mjs';
+import { runDiffReview } from './diff-reviewer.mjs';
+import { recordUsageEvent, readUsageSummary, fetchExternalBalances, formatUsageMarkdown, estimateTokens, getAllCooldowns, clearRouteCooldown, clearAllCooldowns, computeMonthlyBudgetStatus } from './usage-tracker.mjs';
+import { MCP_PROFILES, DEFAULT_MCP_CANONICAL_PATH as MCP_CANONICAL_PATH, CREATIVE_MCP_HINT, buildMcpServersForProfile } from './mcp-profiles.mjs';
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const CONFIG_PATH = process.env.SMART_ROUTER_CONFIG || path.join(HERE, 'models.json');
+const MARKER = '[WYMAGANA DECYZJA SUBAGENTA]';
+const APP_URI = 'ui://smart-hybrid-router/app.html';
+const APP_MIME = 'text/html;profile=mcp-app';
+const APP_HTML_PATH = process.env.SMART_ROUTER_APP_HTML || path.join(HERE, 'app.html');
+const log = (...a) => process.stderr.write('[router] ' + redactSecrets(a.join(' '), [...KNOWN_SECRETS]) + '\n');
+const KNOWN_SECRETS = new Set();
+
+// Shared safety boundaries prompt (fail-open: the router must work when the file is absent).
+let SAFETY_BOUNDARIES_PROMPT = '';
+try {
+  const agentsDir = process.env.SMART_ROUTER_AGENTS_DIR || path.join(os.homedir(), '.agents');
+  const safetyRules = await import(pathToFileURL(path.join(agentsDir, 'tools', 'safety-rules.mjs')).href);
+  if (typeof safetyRules.SAFETY_BOUNDARIES_PROMPT === 'string') SAFETY_BOUNDARIES_PROMPT = safetyRules.SAFETY_BOUNDARIES_PROMPT;
+} catch { /* safety-rules.mjs not available on this host */ }
+const MAX_KNOWN_SECRETS = 200;
+function registerKnownSecrets(list) {
+  for (const v of list || []) {
+    if (KNOWN_SECRETS.size >= MAX_KNOWN_SECRETS) break;
+    if (typeof v === 'string' && v.length >= 8) KNOWN_SECRETS.add(v);
+  }
+}
+
+const activeTasks = new Map(); // taskId -> { id, routeId, engine, model, label, startedAt, taskPreview }
+const pausedMeta = new Map(); // sessionId -> resume context + expiresAtMs
+const PAUSED_META_TTL_MS = 15 * 60 * 1000;
+const pausedMetaSweep = setInterval(() => {
+  const now = Date.now();
+  for (const [sid, meta] of pausedMeta) {
+    if (meta.expiresAtMs && meta.expiresAtMs < now) {
+      pausedMeta.delete(sid);
+      cancelPausedSession(sid);
+    }
+  }
+}, 60000);
+pausedMetaSweep.unref?.();
+const recentRuns = []; // newest-first, capped at 8
+let activeSeq = 0;
+
+const MNEMON_MCP_SCRIPT = process.env.MNEMON_MCP_SCRIPT || '';
+function buildAdvancedMcpServers(memoryMode) {
+  if (memoryMode === 'off') return [];
+  const mnemonBin = resolveMnemonBin();
+  if (!mnemonBin || !fs.existsSync(MNEMON_MCP_SCRIPT)) return [];
+  return [{
+    name: 'mnemon',
+    command: process.execPath,
+    args: [MNEMON_MCP_SCRIPT],
+    env: [{ name: 'MNEMON_BIN', value: mnemonBin }],
+  }];
+}
+
+// MCP profiles are resolved by ./mcp-profiles.mjs (canonical registry + creative auto-detection).
+
+const TOOLS = [
+  {
+    name: 'delegate_smart_task',
+    description:
+      'Deleguj zadanie kodowania do taniego zewnętrznego agenta. Kaskada: Command Code ACP -> FreeLLMAPI fusion -> auto -> pozostałe trasy z models.json. ' +
+      `Jeśli wynik zaczyna się od "${MARKER}", NIE zgaduj: podejmij decyzję i wywołaj to narzędzie ponownie z resume_session_id + decision_reply.`,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        task_description: { type: 'string', description: 'Pełny opis zadania (wymagany, chyba że wznawiasz sesję).' },
+        working_directory: { type: 'string', description: 'Katalog roboczy (domyślnie CWD serwera).' },
+        file_paths: { type: 'array', items: { type: 'string' }, description: 'Istotne pliki (względem working_directory).' },
+        image_paths: { type: 'array', items: { type: 'string' }, description: 'Ścieżki do obrazów (.png/.jpg/.jpeg/.webp/.gif) dla modeli z vision.' },
+        preferred_model: { type: 'string', description: 'Opcjonalnie: nazwa/alias/tag, np. "deepseek v4.1 flash", "muse-spark-1.3", "longcat-2.5", "fusion", "auto", "free".' },
+        tier: { type: 'string', enum: ['auto', ...TIER_NAMES], description: 'Opcjonalny tier/kolejka modeli (neon, hydrogen, advanced, reviewer, coder, routine, multimodal). Domyślnie auto (multimodal przy obrazach, inaczej cascade/coder).' },
+        strict_tier: { type: 'boolean', description: 'Jeśli true, nie spada na fallbackTier po wyczerpaniu wybranego tieru.' },
+        confidential_only: { type: 'boolean', description: 'Jeśli true, wyklucza modele stealth/logs_data (np. dla kodu komercyjnego).' },
+        memory_mode: { type: 'string', enum: ['read_auto', 'read_only', 'off'], description: 'Wspólna pamięć mnemon: read_auto (recall + bramkowany auto-zapis bez AGY), read_only, off. Domyślnie read_auto.' },
+        bugbot_mode: { type: 'string', enum: ['auto', 'gate_only', 'off'], description: 'Automatyczna weryfikacja Bugbot W1+W2 wewnątrz routera: auto (W1+W2+auto-fix), gate_only (tylko W1), off. Dotyczy wyłącznie tras ACP z allow_edits=true w repo git (trasy REST są tekstowe / read-only).' },
+        max_fix_rounds: { type: 'number', description: 'Maksymalna liczba automatycznych rund naprawczych W1/W2 (domyślnie 2).' },
+        mode: { type: 'string', enum: ['auto', 'acp_only', 'rest_only'], description: 'Domyślnie auto.' },
+        strict_model: { type: 'boolean', description: 'Tylko trasy pasujące do preferred_model (bez fallbacku).' },
+        allow_edits: { type: 'boolean', description: 'Czy agent ACP może edytować pliki (domyślnie true). REST zwraca tylko kod/tekst.' },
+        allow_protected_paths: { type: 'boolean', description: 'Zezwól na zapis w chronionych katalogach Qoder (tylko po zgodzie użytkownika).' },
+        resume_session_id: { type: 'string', description: 'ID sesji z komunikatu ' + MARKER + '.' },
+        decision_reply: { type: 'string', description: 'Odpowiedź/decyzja dla subagenta.' },
+        reasoning_effort: { type: 'string', enum: ['max', 'ultra', 'xhigh', 'high', 'medium', 'low', 'off'], description: 'Poziom rozumowania (domyślnie max — wybiera najwyższy wspierany poziom).' },
+        context_window: { type: 'string', enum: ['max', '1m', '200k'], description: 'Długość okna kontekstu (domyślnie max — np. 1m w Perch Roost).' },
+        goal_mode: { type: 'boolean', description: 'Tryb autonomicznej pętli celu (dłuższy timeout + instrukcja iteracyjnej weryfikacji aż do spełnienia kryteriów).' },
+        goal_timeout_ms: { type: 'number', description: 'Timeout dla goal_mode w ms (domyślnie 1800000 = 30 min; 0 = bez twardego limitu, tylko watchdog bezczynności + monitor).' },
+        save_progress: { type: 'boolean', description: 'Domyślnie true — zapisuje plik postępu w smart-hybrid-router/runs/<timestamp>-<slug>.md.' },
+        progress_file: { type: 'string', description: 'Opcjonalna ścieżka do istniejącego pliku postępu (do kontynuacji zadania).' },
+        stall_timeout_ms: { type: 'number', description: 'Limit bezczynności ACP w ms przed automatycznym przełączeniem na kolejną trasę (domyślnie 90000; w trakcie wykonywania narzędzia/skryptu automatycznie wydłużany do min. 300000; 0 = wyłączony).' },
+        checkpoint_every_chars: { type: 'number', description: 'Co ile znaków wyjścia zapisywać checkpoint do pliku postępu (domyślnie 2000, 0 = wyłączone).' },
+        handoff_retry_limit: { type: 'boolean', description: 'Domyślnie true — po wykryciu rate-limit ponów tę samą trasę raz po krótkiej pauzie, zanim przejdziesz do kolejnej.' },
+        mcp_profile: { type: 'string', enum: MCP_PROFILES, default: 'auto', description: 'Profil serwerów MCP przekazywanych trasom ACP: auto (automatycznie dołącza creative: artcraft+forma przy zadaniach graficznych/medialnych/PDF/biurowych/3D, oraz mnemon na advanced), none (bez MCP), core/lsp/rich/research/creative (z ~/.agents/mcp.canonical.json). Domyślnie auto.' },
+        pre_snapshot: { type: 'boolean', description: 'Domyślnie true przy allow_edits=true w repo git: 0-tokenowy snapshot refs/ przed edycją ACP (fail-open, bez wpływu na HEAD).' },
+      },
+    },
+  },
+  {
+    name: 'list_router_models',
+    description: 'Pokaż trasy z models.json: włączone/wyłączone, dostępność kluczy (tylko true/false) i lokalnych usług.',
+    inputSchema: { type: 'object', properties: {} },
+    _meta: { ui: { resourceUri: APP_URI } },
+  },
+  {
+    name: 'manage_router_models',
+    description: 'Zmień models.json (z kopią .bak): add_route, remove_route, toggle_route, reorder_cascade, set_default_acp_model, reorder_tier, assign_tier_route, remove_tier_route, set_tier_fallback, clear_cooldown, set_permission_policy. Klucze podawaj WYŁĄCZNIE jako nazwę zmiennej środowiskowej (apiKeyEnv).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['add_route', 'remove_route', 'toggle_route', 'reorder_cascade', 'set_default_acp_model', 'reorder_tier', 'assign_tier_route', 'remove_tier_route', 'set_tier_fallback', 'clear_cooldown', 'set_permission_policy'] },
+        route: { type: 'object', description: 'add_route: {id,type(acp|openai_chat),model,label?,baseUrl?,apiKeyEnv?,aliases?,tags?,timeoutMs?,localHealthCheck?}' },
+        id: { type: 'string', description: 'remove_route / toggle_route / assign_tier_route / remove_tier_route / clear_cooldown: id trasy.' },
+        kind: { type: 'string', enum: ['rate_limit', 'quota', 'auth_expired'], description: 'clear_cooldown: opcjonalny typ cooldownu do wyczyszczenia.' },
+        enabled: { type: 'boolean', description: 'toggle_route: nowy stan (domyślnie przełącz).' },
+        order: { type: 'array', items: { type: 'string' }, description: 'reorder_cascade / reorder_tier: lista id w nowej kolejności.' },
+        model_id: { type: 'string', description: 'set_default_acp_model: id trasy ACP lub model.' },
+        tier: { type: 'string', enum: [...TIER_NAMES], description: 'Nazwa tieru dla akcji tierowych.' },
+        fallbackTier: { type: 'string', description: 'set_tier_fallback: nazwa tieru fallbackowego (lub "" aby wyłączyć).' },
+        policy: { type: 'string', enum: ['turbo', 'edits_only', 'ask', 'inherit'], description: 'set_permission_policy: polityka uprawnień ACP (turbo | edits_only | ask; inherit tylko przy podanym tier).' },
+      },
+      required: ['action'],
+    },
+  },
+  {
+    name: 'run_quality_gate',
+    description: 'Warstwa 1 (0 tokenów): deterministyczna bramka jakości — Secret Gate (gitleaks + regex) -> lint/typecheck zmienionych plików (ruff, pyright, biome/eslint, PSScriptAnalyzer, shellcheck) -> szybkie testy targetowane.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        working_directory: { type: 'string', description: 'Katalog repozytorium.' },
+        base_ref: { type: 'string', description: 'Opcjonalny punkt odniesienia git (np. main, HEAD~1).' },
+        paths: { type: 'array', items: { type: 'string' }, description: 'Opcjonalna jawna lista plików do sprawdzenia.' },
+        mode: { type: 'string', enum: ['fast', 'lint_only', 'full'], description: 'Domyślnie fast.' },
+      },
+    },
+  },
+  {
+    name: 'review_diff',
+    description: 'Warstwa 2 (0 tokenów Google): tani cross-model Bugbot review na git diff -U8 z obowiązkowym Secret Gate i wykluczeniem rodziny autora.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        working_directory: { type: 'string', description: 'Katalog repozytorium.' },
+        base_ref: { type: 'string', description: 'Opcjonalny ref git.' },
+        intent: { type: 'string', description: 'Krótki opis celu zmiany / specyfikacji.' },
+        exclude_family: { type: 'string', description: 'Rodzina modelu autora do wykluczenia (np. deepseek, glm).' },
+        preferred_model: { type: 'string', description: 'Opcjonalny preferowany model recenzenta.' },
+        confidential_only: { type: 'boolean', description: 'Wyklucz modele stealth/logs_data.' },
+      },
+    },
+  },
+  {
+    name: 'get_router_usage',
+    description: 'Zunifikowany raport zużycia i limitów Smart Hybrid Router (wywołania, tokeny, cooldowny, zaoszczędzone tury AGY + opcjonalnie oficjalne salda OpenRouter/DeepSeek/SiliconFlow/OpenCode).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        period: { type: 'string', enum: ['today', '7d', '30d', 'all'], description: 'Okres raportu (domyślnie 7d).' },
+        refresh_balances: { type: 'boolean', description: 'Czy odpytać oficjalne API sald i opencode stats (domyślnie false, cache 5 min).' },
+      },
+    },
+    _meta: { ui: { resourceUri: APP_URI } },
+  },
+  {
+    name: 'open_router_panel',
+    title: 'Smart Router',
+    description: 'Otwiera interaktywny panel GUI Smart Hybrid Router: lista modeli, status kluczy i lokalnych usług, przełączniki kaskady.',
+    inputSchema: { type: 'object', properties: {} },
+    _meta: {
+      ui: { resourceUri: APP_URI },
+      'com.google.antigravity/ui': { entrypoints: [{ type: 'aux_pane', title: 'Smart Router' }, { type: 'global', title: 'Smart Router' }] },
+    },
+  },
+  {
+    name: 'app_router_action',
+    title: 'Smart Router (akcje panelu)',
+    description: 'Tylko dla panelu GUI: refresh, toggle, move, set_primary, add_route, remove_route, test_route, update_route, set_permission_policy.',
+    inputSchema: {
+      type: 'object',
+      required: ['action'],
+      properties: {
+        action: { type: 'string', enum: ['refresh', 'toggle', 'move', 'set_primary', 'add_route', 'remove_route', 'test_route', 'update_route', 'tier_move', 'tier_primary', 'tier_assign', 'tier_remove', 'tier_fallback', 'get_usage', 'clear_cooldown', 'set_permission_policy'] },
+        id: { type: 'string' },
+        kind: { type: 'string' },
+        tier: { type: 'string' },
+        fallbackTier: { type: 'string' },
+        policy: { type: 'string', enum: ['turbo', 'edits_only', 'ask', 'inherit'] },
+        period: { type: 'string' },
+        refreshBalances: { type: 'boolean' },
+        enabled: { type: 'boolean' },
+        direction: { type: 'string', enum: ['up', 'down'] },
+        route: { type: 'object' },
+        defaultEffort: { type: 'string', description: 'update_route: domyślny effort trasy ("" lub "auto" usuwa ustawienie).' },
+        defaultContextWindow: { type: 'string', description: 'update_route: domyślne okno kontekstu trasy ("" lub "auto" usuwa ustawienie).' },
+      },
+    },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+];
+
+const text = (t, isError = false) => ({ content: [{ type: 'text', text: t }], ...(isError ? { isError: true } : {}) });
+const withState = (summary, state, isError = false) => ({ content: [{ type: 'text', text: summary }], structuredContent: state, ...(isError ? { isError: true } : {}) });
+
+const VALID_PERMISSION_POLICIES = new Set(PERMISSION_POLICIES);
+function resolvePermissionPolicy(cfg, tierName = null) {
+  const globalPolicy = VALID_PERMISSION_POLICIES.has(cfg?.acp?.permissionPolicy)
+    ? cfg.acp.permissionPolicy
+    : 'turbo';
+  if (tierName && tierName !== 'auto') {
+    const tierPolicy = cfg?.tiers?.[tierName]?.permissionPolicy;
+    if (tierPolicy && tierPolicy !== 'inherit' && VALID_PERMISSION_POLICIES.has(tierPolicy)) {
+      return tierPolicy;
+    }
+  }
+  return globalPolicy;
+}
+function formatAcp(r, route) {
+  if (r.status === 'needs_decision') return text(r.message);
+  if (r.status === 'ok') {
+    const note = r.modelApplied === false ? ' (uwaga: nie potwierdzono przełączenia modelu, użyto domyślnego modelu Command Code)' : '';
+    return text(`### Wynik: ${route.label || route.id} [ACP]${note}\n\n${r.text}`);
+  }
+  return text(`Błąd sesji ACP: ${r.error}`, true);
+}
+
+const GOAL_INSTRUCTIONS =
+  'TRYB CELU (goal mode): Pracuj autonomicznie i iteracyjnie aż do pełnego spełnienia kryteriów akceptacji.\n' +
+  '1. Ustal konkretne kryteria akceptacji zadania.\n' +
+  '2. Wykonaj implementację.\n' +
+  '3. Uruchom testy/sprawdzenia (testy jednostkowe, typecheck, lint, build) i przeczytaj wyniki.\n' +
+  '4. Napraw wszystkie błędy i powtarzaj kroki 3-4, aż wszystko przejdzie.\n' +
+  '5. Dopiero gdy wszystkie kryteria są zweryfikowane, zwróć końcowe podsumowanie wraz z dowodami (wyniki testów).\n' +
+  `Pauzuj wyłącznie przez Return-and-Resume (${MARKER}) gdy wymaganie jest naprawdę niejednoznaczne.\n\nZADANIE:\n`;
+
+function applyGoalMode(task, goalMode) {
+  if (goalMode !== true) return task;
+  return GOAL_INSTRUCTIONS + task;
+}
+
+// ---- Progress checkpoint files (always under smart-hybrid-router/runs, never in project/Qoder dirs) ----
+const RUNS_DIR = path.join(HERE, 'runs');
+
+function slugify(text, max = 32) {
+  return String(text || 'run')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, max) || 'run';
+}
+
+function timestampSlug() {
+  const d = new Date();
+  const p = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
+}
+
+function resolveProgressPath(args, cwd, cfg) {
+  const requested = args.progress_file ? path.resolve(cwd, args.progress_file) : null;
+  if (requested) {
+    const blocked = isProtectedPath(requested, cfg.acp?.blockedWritePaths) && args.allow_protected_paths !== true;
+    if (!blocked) {
+      try { fs.mkdirSync(path.dirname(requested), { recursive: true }); return requested; }
+      catch (e) { log('progress_file dir creation failed, falling back to runs/:', e.message); }
+    } else {
+      log('progress_file in protected path rejected, falling back to runs/:', requested);
+    }
+  }
+  return path.join(RUNS_DIR, `${timestampSlug()}-${slugify(args.task_description)}.md`);
+}
+
+function initProgressLog(args, cwd, cfg) {
+  if (args.save_progress === false) return null;
+  const progressPath = resolveProgressPath(args, cwd, cfg);
+  const isNew = !fs.existsSync(progressPath);
+  try {
+    fs.mkdirSync(path.dirname(progressPath), { recursive: true });
+    if (isNew) {
+      const content =
+        '# Run Progress\n' +
+        `- Started: ${new Date().toISOString()}\n` +
+        `- Working directory: ${cwd}\n` +
+        `- Task: ${redactSecrets(String(args.task_description || '').slice(0, 300), secretValuesForConfig(cfg))}\n\n` +
+        '## Checklist (agent-maintained)\n' +
+        '- [ ] Analyze & plan\n' +
+        '- [ ] Implement changes\n' +
+        '- [ ] Verify\n\n' +
+        '## Execution log (router-maintained)\n';
+      fs.writeFileSync(progressPath, content, 'utf8');
+    }
+    return progressPath;
+  } catch (e) {
+    log('progress log init failed:', e.message);
+    return null;
+  }
+}
+
+function appendProgress(progressPath, line) {
+  if (!progressPath) return;
+  try { fs.appendFileSync(progressPath, line.endsWith('\n') ? line : line + '\n', 'utf8'); } catch (e) { log('appendProgress failed:', e.message); }
+}
+
+// Progress files are plain text on disk: redact before anything is written.
+function appendProgressSafe(progressPath, line, secrets) {
+  appendProgress(progressPath, redactSecrets(line, secrets));
+}
+
+function stamp() {
+  return new Date().toISOString();
+}
+
+// How much of the previous route's output the next route is shown. The tail is
+// where the work stopped; the head is usually just a restatement of the task.
+const HANDOFF_TAIL_CHARS = 1500;
+
+// Rolling checkpoint: the agent's own words, so a handoff route can resume from
+// real work instead of a blank slate.
+function writeCheckpoint(progressPath, secrets, ev) {
+  if (!progressPath || !ev?.tail) return;
+  const body = redactSecrets(String(ev.tail), secrets).trim();
+  if (!body) return;
+  appendProgress(
+    progressPath,
+    `\n#### Checkpoint ${stamp()} (~${ev.chars} chars, ${ev.tools?.length || 0} tool calls)\n\`\`\`\n${body.slice(-1500)}\n\`\`\`\n`,
+  );
+}
+
+function gitStatusShort(cwd) {
+  try {
+    const r = spawnSync('git', ['status', '--short'], { cwd, windowsHide: true, timeout: 3000, encoding: 'utf8' });
+    return (r?.stdout || '').trim();
+  } catch { return ''; }
+}
+
+// ---- 0-token Git shadow snapshot (refs/ only, never touches HEAD/index) ----
+const GIT_SNAPSHOT_SCRIPTS = [
+  path.join(os.homedir(), '.agents', 'scripts', 'git-snap.ps1'),
+  path.join(os.homedir(), '.gemini', 'config', 'scripts', 'agy-snap.ps1'),
+];
+
+// Strictly fail-open: any missing repo/script/runtime yields null and the run continues.
+function createPreEditSnapshot(cwd, slug) {
+  try {
+    if (!cwd || !fs.existsSync(path.join(cwd, '.git'))) return null;
+    const scriptPath = GIT_SNAPSHOT_SCRIPTS.find((p) => fs.existsSync(p));
+    if (!scriptPath) return null;
+    const label = 'router-' + slugify(slug || 'run', 40);
+    const psArgs = ['-NoProfile', '-NonInteractive', '-File', scriptPath, '-RepoPath', cwd, '-Label', label];
+    const opts = { windowsHide: true, timeout: 5000, encoding: 'utf8' };
+    let r = spawnSync('pwsh', psArgs, opts);
+    if (r.error && r.error.code !== 'ETIMEDOUT') r = spawnSync('powershell', psArgs, opts);
+    const out = `${r.stdout || ''}\n${r.stderr || ''}`;
+    const match = out.match(/Snapshot saved[:\s]+(refs\/\S+)/);
+    return match ? match[1] : null;
+  } catch { return null; }
+}
+
+function progressNote(progressPath) {
+  if (!progressPath) return '';
+  return `\n\nPlik postępu: ${progressPath}\nAktualizuj w nim sekcję "## Checklist" (zamieniaj "- [ ]" na "- [x]") po ukończeniu każdego większego kroku. Nie usuwaj istniejących wpisów.`;
+}
+
+function handoffNote(handoffContext, progressPath) {
+  if (!handoffContext) return '';
+  const parts = [
+    `\n\nHANDOFF (poprzednia trasa "${handoffContext.routeId}" zakończyła się: ${handoffContext.reasonType || 'error'}${handoffContext.limitKind ? ' / ' + handoffContext.limitKind : ''}${handoffContext.error ? ' — ' + handoffContext.error : ''}).`,
+    progressPath ? `Kontynuuj na podstawie pliku postępu: ${progressPath}` : '',
+    handoffContext.tools?.length ? `Wykonane narzędzia: ${handoffContext.tools.slice(-40).join(', ')}` : '',
+    handoffContext.gitStatus ? `Zmienione pliki (git status --short):\n${handoffContext.gitStatus}` : '',
+    handoffContext.lastOutput ? `Ostatnie wyjście poprzedniego agenta (koniec, ostatnie ${HANDOFF_TAIL_CHARS} znaków):\n${String(handoffContext.lastOutput).slice(-HANDOFF_TAIL_CHARS)}` : '',
+    handoffContext.attempts?.length > 1
+      ? `Wcześniejsze trasy w tej kaskadzie:\n${handoffContext.attempts.map((a) => `- ${a.routeId} [${a.reasonType}${a.limitKind ? '/' + a.limitKind : ''}]: ${a.error}`).join('\n')}`
+      : '',
+    'Kontynuuj od miejsca, w którym poprzedni agent zakończył. NIE powtarzaj już ukończonej pracy.',
+  ];
+  return '\n\n' + parts.filter(Boolean).join('\n');
+}
+
+async function delegate(args) {
+  const cfg = loadConfig(CONFIG_PATH);
+  if (args.resume_session_id) {
+    const meta = pausedMeta.get(args.resume_session_id) || null;
+    pausedMeta.delete(args.resume_session_id);
+    const r = await resumeAcpSession(args.resume_session_id, args.decision_reply);
+    if (r.status === 'needs_decision' && meta) {
+      pausedMeta.set(r.sessionId || args.resume_session_id, { ...meta, expiresAtMs: Date.now() + PAUSED_META_TTL_MS });
+      return formatAcp(r, meta.route);
+    }
+    if (r.status === 'error' && meta) {
+      const dur = Date.now() - (meta.startedAt || Date.now());
+      recordUsageEvent({
+        kind: 'delegate', routeId: meta.route.id, engine: meta.engineName, model: meta.route.model,
+        tier: meta.effectiveTier, status: 'error', durationMs: dur,
+        reasonType: r.reasonType || 'error', limitKind: r.limitKind || null,
+        inputTokens: 0, outputTokens: estimateTokens(r.partialText || ''), tokensEstimated: true,
+      });
+    }
+    if (r.status === 'ok' && meta) {
+      const dur = Date.now() - (meta.startedAt || Date.now());
+      recordUsageEvent({
+        kind: 'delegate', routeId: meta.route.id, engine: meta.engineName, model: meta.route.model,
+        tier: meta.effectiveTier, status: 'ok', durationMs: dur,
+        inputTokens: r.usageUsed || estimateTokens(meta.intent || ''), outputTokens: estimateTokens(r.text), tokensEstimated: !r.usageUsed,
+      });
+      recentRuns.unshift({
+        routeId: meta.route.id, engine: meta.engineName, model: meta.route.model, label: meta.route.label || meta.route.id,
+        status: 'ok', durationMs: dur, finishedAt: new Date().toISOString(), taskPreview: meta.taskPreview || '(resumed)',
+        appliedEffort: r.appliedEffort || null, appliedContextWindow: r.appliedContextWindow || null,
+        reasonType: null, limitKind: null, progressPath: meta.progressPath || null,
+      });
+      if (recentRuns.length > 8) recentRuns.length = 8;
+      const post = await runPostCompletionPipeline({ ...meta, rawText: r.text });
+      return text(header(meta.route, [], r, meta.progressPath) + post.text);
+    }
+    return formatAcp(r, meta?.route || { id: 'resumed-session', label: 'sesja wznowiona' });
+  }
+  if (!args.task_description) return text('Brak task_description.', true);
+  const cwd = path.resolve(args.working_directory || process.cwd());
+  if (!fs.existsSync(cwd)) return text(`working_directory nie istnieje: ${cwd}`, true);
+  const allowEdits = args.allow_edits !== false;
+  if (allowEdits && !args.allow_protected_paths && isProtectedPath(cwd, cfg.acp.blockedWritePaths)) {
+    return text(`${MARKER}: Ścieżka robocza należy do chronionego katalogu Qoder (${cwd}). Potwierdź wyraźnie z użytkownikiem i przekaż allow_protected_paths=true lub użyj allow_edits=false.`);
+  }
+  // Split files vs images so binary images are never read as UTF-8 text.
+  const rawFiles = Array.isArray(args.file_paths) ? args.file_paths : [];
+  const filePaths = rawFiles.filter((p) => !isImagePath(p));
+  const imagePaths = [
+    ...(Array.isArray(args.image_paths) ? args.image_paths : []),
+    ...rawFiles.filter((p) => isImagePath(p)),
+  ];
+
+  const effectiveTier = args.tier || (imagePaths.length ? 'multimodal' : 'auto');
+  const activeCooldowns = getAllCooldowns();
+  const routesWithoutCooldown = selectRoutes(cfg, {
+    preferredModel: args.preferred_model,
+    mode: args.mode || 'auto',
+    strict: args.strict_model === true,
+    tier: effectiveTier,
+    strictTier: args.strict_tier === true,
+    confidentialOnly: args.confidential_only === true,
+    hasImages: imagePaths.length > 0,
+  });
+  let routes = selectRoutes(cfg, {
+    preferredModel: args.preferred_model,
+    mode: args.mode || 'auto',
+    strict: args.strict_model === true,
+    tier: effectiveTier,
+    strictTier: args.strict_tier === true,
+    confidentialOnly: args.confidential_only === true,
+    hasImages: imagePaths.length > 0,
+    cooldowns: activeCooldowns,
+  });
+  if (!routes.length) return text('Brak pasujących, włączonych tras w models.json.', true);
+
+  // Gemini Tier 1 monthly budget guard (soft block): at/above the configured
+  // threshold, paid gemini-family routes are skipped so the cascade falls back
+  // (e.g. tier neon -> hydrogen -> advanced) instead of burning the $10 budget. Strict
+  // model selection bypasses the guard on purpose.
+  const geminiBudget = cfg.budgets?.gemini ? computeMonthlyBudgetStatus(cfg, { family: 'gemini' }) : null;
+  let budgetSkippedNote = null;
+  if (geminiBudget?.blocked && args.strict_model !== true) {
+    const kept = routes.filter((r) => routeFamily(r) !== 'gemini');
+    if (kept.length && kept.length !== routes.length) {
+      budgetSkippedNote = `- [budget] pominięto trasy Gemini Tier 1: przekroczono miękki limit $${geminiBudget.spentUsd.toFixed(2)}/$${geminiBudget.limitUsd.toFixed(2)} (~${geminiBudget.spentPln.toFixed(1)} zł)`;
+      routes = kept;
+    }
+  }
+  const geminiBudgetWarnNote = (geminiBudget?.warn && !geminiBudget.blocked)
+    ? `⚠️ Budżet Gemini Tier 1: $${geminiBudget.spentUsd.toFixed(2)}/$${geminiBudget.limitUsd.toFixed(2)} (${geminiBudget.pct.toFixed(1)}%) — zbliża się miękka blokada.`
+    : null;
+  const skippedByCooldown = routesWithoutCooldown
+    .filter((r) => activeCooldowns[r.id] && !routes.includes(r))
+    .map((r) => `${r.id}(${activeCooldowns[r.id].kind})`);
+
+  const goalMode = args.goal_mode === true;
+  const goalTimeoutMs = goalMode ? (args.goal_timeout_ms === 0 ? 0 : (Number(args.goal_timeout_ms) > 0 ? Number(args.goal_timeout_ms) : 1800000)) : null;
+  const memoryMode = args.memory_mode || 'read_auto';
+  const mcpProfile = MCP_PROFILES.includes(args.mcp_profile) ? args.mcp_profile : 'auto';
+  const bugbotMode = args.bugbot_mode || (allowEdits ? 'auto' : 'off');
+  const maxFixRounds = Number.isFinite(Number(args.max_fix_rounds)) ? Math.max(0, Math.min(3, Number(args.max_fix_rounds))) : 2;
+
+  let memContext = '';
+  if (memoryMode !== 'off') {
+    const rec = recallSharedMemory({ cwd, taskDescription: args.task_description });
+    if (rec.ok && rec.block) memContext = rec.block;
+  }
+  const baseTask = applyGoalMode(args.task_description, goalMode)
+    + memContext
+    + (memoryMode === 'read_auto' ? MEMORY_CAPTURE_INSTRUCTIONS : '');
+  const task = baseTask;
+  const maxFileChars = cfg.rest?.maxFileChars || 400000;
+
+  const taskPreview = String(args.task_description).slice(0, 90);
+  const taskId = `run-${++activeSeq}-${Date.now()}`;
+  let last = null; // { routeId, engine, model, label, status, startedAt, appliedEffort, appliedContextWindow }
+
+  const registerActive = (route, engine, startedAtMs) => {
+    activeTasks.set(taskId, {
+      id: taskId, routeId: route.id, engine, model: route.model, label: route.label || route.id,
+      startedAt: new Date(startedAtMs).toISOString(), taskPreview, note: null,
+    });
+  };
+
+  // Live status for the GUI banner (rate-limit retry, handoff in progress).
+  const emitActiveNote = (id, note) => {
+    const t = activeTasks.get(id);
+    if (t) t.note = note;
+  };
+
+  const stallTimeoutMs = args.stall_timeout_ms === 0 ? 0 : (Number(args.stall_timeout_ms) > 0 ? Number(args.stall_timeout_ms) : 90000);
+  const checkpointEvery = args.checkpoint_every_chars === 0 ? 0 : (Number(args.checkpoint_every_chars) > 0 ? Number(args.checkpoint_every_chars) : 2000);
+  const retryOnRateLimit = args.handoff_retry_limit !== false;
+  const progressPath = initProgressLog(args, cwd, cfg);
+  const secrets = secretValuesForConfig(cfg);
+  registerKnownSecrets(secrets);
+  let handoffContext = null;
+
+  // One shadow snapshot before any ACP edit route can touch the working tree.
+  let snapshotRef = null;
+  if (allowEdits && args.pre_snapshot !== false && routes.some((r) => r.type === 'acp')) {
+    snapshotRef = createPreEditSnapshot(cwd, slugify(args.task_description));
+    if (snapshotRef) appendProgressSafe(progressPath, `- [${stamp()}] SNAPSHOT ${snapshotRef} (pre-edit, 0 tokenów)`, secrets);
+  }
+
+  const attempts = [];
+  if (budgetSkippedNote) attempts.push(budgetSkippedNote);
+  if (skippedByCooldown.length) attempts.push(`- [cooldown] pominięto: ${skippedByCooldown.join(', ')}`);
+  const failedRoutes = []; // cumulative, newest-last: what the next route is told
+  const acpBrokenEngines = new Set();
+
+  // Fold one failed attempt into the handoff state the next route receives.
+  const recordFailure = (route, rType, error, extra = {}) => {
+    const entry = { routeId: route.id, reasonType: rType, limitKind: extra.limitKind || null, error: redactSecrets(error || '', secrets) };
+    failedRoutes.push(entry);
+    const gStatus = extra.gitStatus !== undefined ? extra.gitStatus : gitStatusShort(cwd);
+    const lastOutput = extra.lastOutput ? redactSecrets(extra.lastOutput, secrets) : '';
+    if (rType === 'limit' || rType === 'stall' || rType === 'timeout' || extra.tools?.length || lastOutput) {
+      handoffContext = {
+        routeId: route.id, reasonType: rType, limitKind: entry.limitKind, error: entry.error,
+        tools: extra.tools || [], gitStatus: gStatus, lastOutput, attempts: [...failedRoutes],
+      };
+    }
+    return entry;
+  };
+  try {
+    for (const route of routes) {
+      const effectiveRoute = goalMode ? { ...route, timeoutMs: goalTimeoutMs, goalTimeoutMs } : route;
+      const routeEffort = args.reasoning_effort || route.defaultEffort || 'max';
+      const routeContext = args.context_window || route.defaultContextWindow || 'max';
+      let routeTask = task + handoffNote(handoffContext, progressPath) + (route.type === 'acp' ? progressNote(progressPath) : '');
+      if (route.type === 'acp' && allowEdits && SAFETY_BOUNDARIES_PROMPT && !routeTask.includes(SAFETY_BOUNDARIES_PROMPT)) {
+        routeTask += `\n\n${SAFETY_BOUNDARIES_PROMPT}`;
+      }
+      if (route.type === 'acp') {
+        const engineName = route.engine || 'commandcode';
+        if (acpBrokenEngines.has(engineName)) { attempts.push(`- ${route.id}: pominięto (ACP ${engineName} niedostępne)`); continue; }
+        const engineCfg = resolveAcpEngine(cfg, engineName);
+        if (!fs.existsSync(engineCfg.cliScript)) { acpBrokenEngines.add(engineName); attempts.push(`- ${route.id}: brak ${engineCfg.cliScript}`); continue; }
+        log('try ACP', engineName, route.id);
+        appendProgressSafe(progressPath, `- [${stamp()}] START ACP ${route.id} (${engineName} · ${route.model})`, secrets);
+        const startedAt = Date.now();
+        last = { routeId: route.id, engine: engineName, model: route.model, label: route.label || route.id, status: 'running', startedAt };
+        registerActive(route, engineName, startedAt);
+        let checkpointAt = 0;
+        const mcpServers = buildMcpServersForProfile(mcpProfile, {
+          memoryMode, effectiveTier, engineName, canonicalPath: MCP_CANONICAL_PATH,
+          taskDescription: args.task_description, filePaths, imagePaths,
+          buildAdvancedServers: buildAdvancedMcpServers, log,
+        });
+        const effectiveMcpServers = engineCfg.supportsMcp === false ? [] : mcpServers;
+        if (effectiveMcpServers.length) {
+          appendProgressSafe(progressPath, `  - mcp(${mcpProfile}): ${effectiveMcpServers.map((s) => s.name).join(', ')}`, secrets);
+          if (effectiveMcpServers.some((s) => s.name === 'artcraft') && !routeTask.includes(CREATIVE_MCP_HINT)) {
+            routeTask += CREATIVE_MCP_HINT;
+          }
+        }
+        const effectivePermissionPolicy = resolvePermissionPolicy(cfg, effectiveTier);
+        const runOnce = () => runAcp({
+          route: effectiveRoute, acpCfg: engineCfg, task: routeTask, cwd,
+          allowEdits, allowProtected: args.allow_protected_paths === true, filePaths, imagePaths,
+          reasoningEffort: routeEffort, contextWindow: routeContext, stallTimeoutMs,
+          extraSecrets: secrets, mcpServers: effectiveMcpServers, permissionPolicy: effectivePermissionPolicy,
+          progressPath,
+          onProgress: (ev) => {
+            if (ev.type === 'tool') appendProgressSafe(progressPath, `  - tool: ${ev.title}`, secrets);
+            else if (ev.type === 'text') appendProgressSafe(progressPath, `  - output: ~${ev.chars} znaków`, secrets);
+            else if (ev.type === 'checkpoint' && checkpointEvery > 0 && ev.chars - checkpointAt >= checkpointEvery) {
+              checkpointAt = ev.chars;
+              writeCheckpoint(progressPath, secrets, ev);
+            } else if (ev.type === 'limit') {
+              appendProgressSafe(progressPath, `  - limit: ${ev.limitKind || 'limit'} po ~${ev.chars} znakach`, secrets);
+            } else if (ev.type === 'stall') {
+              appendProgressSafe(progressPath, `  - stall: brak aktywności ${Math.round((ev.idleMs || 0) / 1000)} s`, secrets);
+            } else if (ev.type === 'monitor') {
+              const mins = (ev.elapsedMs / 60000).toFixed(1);
+              appendProgressSafe(progressPath, `  - monitor: aktywna sesja (${mins} min, narzędzia: ${ev.toolsCount}, aktywne: ${ev.runningTools}, bezczynność: ${Math.round((ev.idleMs || 0) / 1000)} s)`, secrets);
+              emitActiveNote(taskId, `aktywna (${mins} min, ${ev.toolsCount} narzędzi)`);
+            } else if (ev.type === 'monitor_extend') {
+              const mins = (ev.elapsedMs / 60000).toFixed(1);
+              const extMin = (ev.extendMs / 60000).toFixed(1);
+              const capMin = (ev.hardCapMs / 60000).toFixed(1);
+              appendProgressSafe(progressPath, `  - monitor: sesja nadal aktywna po ${mins} min — przedłużam okno (+${extMin} min, sufit ${capMin} min)`, secrets);
+              emitActiveNote(taskId, `przedłużono okno (+${extMin} min, ${ev.toolsCount} narzędzi)`);
+            }
+          },
+        });
+        let r = await runOnce();
+        // A rate limit is usually transient: one short pause beats losing the
+        // session and re-briefing a fresh agent on the next route.
+        if (retryOnRateLimit && r.status === 'error' && r.reasonType === 'limit' && r.limitKind === 'rate_limit') {
+          const backoffMs = Math.min(15000, 2000 * (1 + failedRoutes.length));
+          appendProgressSafe(progressPath, `- [${stamp()}] RETRY ${route.id} po rate-limit (${backoffMs} ms)`, secrets);
+          emitActiveNote(taskId, `rate-limit — ponawiam ${route.label || route.id} za ${Math.round(backoffMs / 1000)} s`);
+          await new Promise((res2) => { const t = setTimeout(res2, backoffMs); t.unref?.(); });
+          r = await runOnce();
+        }
+        if (r.status === 'needs_decision') {
+          last.status = 'needs_decision';
+          if (r.sessionId) {
+            pausedMeta.set(r.sessionId, {
+              cfg, cwd, route: effectiveRoute, engineCfg, engineName, allowEdits,
+              allowProtected: args.allow_protected_paths === true,
+              bugbotMode, maxFixRounds, memoryMode,
+              confidentialOnly: args.confidential_only === true,
+              intent: String(args.task_description || '').slice(0, 400),
+              secrets, progressPath, effectiveTier, routeEffort, routeContext, stallTimeoutMs,
+              startedAt, taskPreview, expiresAtMs: Date.now() + PAUSED_META_TTL_MS,
+            });
+          }
+          appendProgressSafe(progressPath, `- [${stamp()}] PAUSED (needs_decision) ${route.id}${r.pauseReason ? ` — ${r.pauseReason}` : ''}`, secrets);
+          return text(r.message);
+        }
+        if (r.status === 'ok') {
+          last = { ...last, status: 'ok', appliedEffort: r.appliedEffort, appliedContextWindow: r.appliedContextWindow };
+          emitActiveNote(taskId, null);
+          recordUsageEvent({
+            kind: 'delegate', routeId: route.id, engine: engineName, model: route.model, tier: effectiveTier,
+            status: 'ok', durationMs: Date.now() - startedAt,
+            inputTokens: r.usageUsed || estimateTokens(routeTask),
+            outputTokens: estimateTokens(r.text),
+            tokensEstimated: !r.usageUsed,
+          });
+          appendProgressSafe(progressPath, `- [${stamp()}] DONE ${route.id} (${Date.now() - startedAt} ms)`, secrets);
+          const post = await runPostCompletionPipeline({
+            cfg, cwd, route, engineCfg, engineName, rawText: r.text, allowEdits,
+            allowProtected: args.allow_protected_paths === true,
+            bugbotMode, maxFixRounds, memoryMode,
+            confidentialOnly: args.confidential_only === true,
+            intent: String(args.task_description || '').slice(0, 400),
+            secrets, progressPath, effectiveTier, routeEffort, routeContext, stallTimeoutMs,
+          });
+          return text(header(effectiveRoute, attempts, r, progressPath, snapshotRef) + post.text + (r.modelApplied === false ? '\n\n(uwaga: nie potwierdzono przełączenia modelu ACP)' : '') + (routeFamily(route) === 'gemini' && geminiBudgetWarnNote ? `\n\n${geminiBudgetWarnNote}` : ''));
+        }
+        if (r.fatal) acpBrokenEngines.add(engineName);
+        const rType = r.reasonType || 'error';
+        recordUsageEvent({
+          kind: 'delegate', routeId: route.id, engine: engineName, model: route.model, tier: effectiveTier,
+          status: 'error', durationMs: Date.now() - startedAt, reasonType: rType, limitKind: r.limitKind || null,
+          inputTokens: estimateTokens(routeTask), outputTokens: estimateTokens(r.partialText || ''), tokensEstimated: true,
+        });
+        attempts.push(`- ${route.id} [${rType}${r.limitKind ? '/' + r.limitKind : ''}]: ${r.error}`);
+        last.status = 'error';
+        last.reasonType = rType;
+        last.limitKind = r.limitKind || null;
+        const gStatus = gitStatusShort(cwd);
+        const lastOutput = r.partialText ? r.partialText.slice(-1500) : '';
+        recordFailure(route, rType, r.error, { limitKind: r.limitKind, tools: r.tools, gitStatus: gStatus, lastOutput });
+        emitActiveNote(taskId, `handoff: ${route.label || route.id} → ${rType}${r.limitKind ? '/' + r.limitKind : ''}`);
+        appendProgressSafe(progressPath, `- [${stamp()}] FAILED ${route.id} (${rType}${r.limitKind ? '/' + r.limitKind : ''}: ${r.error})`, secrets);
+        appendProgressSafe(
+          progressPath,
+          `\n### Handoff after ${route.id} (${rType}${r.limitKind ? '/' + r.limitKind : ''}: ${r.error})\n` +
+          (r.tools?.length ? `- Tools: ${r.tools.slice(-40).join(', ')}\n` : '') +
+          (gStatus ? `- Git status:\n\`\`\`\n${gStatus}\n\`\`\`\n` : '') +
+          (lastOutput ? `- Partial output:\n${lastOutput}\n` : ''),
+          secrets,
+        );
+        log('ACP failed', route.id, rType, r.error);
+      } else if (route.type === 'openai_chat') {
+        log('try REST', route.id);
+        appendProgressSafe(progressPath, `- [${stamp()}] START REST ${route.id} (${route.model})`, secrets);
+        const startedAt = Date.now();
+        last = { routeId: route.id, engine: 'rest', model: route.model, label: route.label || route.id, status: 'running', startedAt };
+        registerActive(route, 'rest', startedAt);
+        let checkpointAt = 0;
+        const runRestOnce = () => callRest({
+          route: effectiveRoute, task: routeTask, cwd, filePaths, imagePaths,
+          reasoningEffort: routeEffort, maxFileChars, stallTimeoutMs,
+          onProgress: (ev) => {
+            if (ev.type === 'text' && checkpointEvery > 0 && ev.chars - checkpointAt >= checkpointEvery) {
+              checkpointAt = ev.chars;
+              appendProgressSafe(progressPath, `  - stream: ~${ev.chars} znaków`, secrets);
+            } else if (ev.type === 'checkpoint') {
+              writeCheckpoint(progressPath, secrets, ev);
+            }
+          },
+        });
+        let r = await runRestOnce();
+        // Same transient-rate-limit courtesy the ACP path gets: one short pause
+        // before spending a different route's quota on the same request.
+        if (retryOnRateLimit && !r.ok && r.reasonType === 'limit' && r.limitKind === 'rate_limit') {
+          const backoffMs = Math.min(15000, 2000 * (1 + failedRoutes.length));
+          appendProgressSafe(progressPath, `- [${stamp()}] RETRY ${route.id} po rate-limit (${backoffMs} ms)`, secrets);
+          emitActiveNote(taskId, `rate-limit — ponawiam ${route.label || route.id} za ${Math.round(backoffMs / 1000)} s`);
+          await new Promise((res2) => { const t = setTimeout(res2, backoffMs); t.unref?.(); });
+          r = await runRestOnce();
+        }
+        if (r.ok && r.needsDecision) {
+          last.status = 'needs_decision';
+          recordUsageEvent({
+            kind: 'delegate', routeId: route.id, engine: 'rest', model: route.model, tier: effectiveTier,
+            status: 'needs_decision', durationMs: Date.now() - startedAt,
+            inputTokens: r.usage?.prompt_tokens || estimateTokens(routeTask),
+            outputTokens: r.usage?.completion_tokens || estimateTokens(r.text),
+            reasoningTokens: r.usage?.reasoning_tokens || 0,
+            cachedTokens: r.usage?.cached_tokens || 0,
+            tokensEstimated: !r.usage,
+            rateLimitHeaders: r.rateLimitHeaders || null,
+          });
+          appendProgressSafe(progressPath, `- [${stamp()}] PAUSED (needs_decision) ${route.id}${r.pauseReason ? ` — ${r.pauseReason}` : ''}`, secrets);
+          return text(r.text);
+        }
+        if (r.ok) {
+          last = { ...last, status: 'ok', appliedEffort: null, appliedContextWindow: null };
+          emitActiveNote(taskId, null);
+          recordUsageEvent({
+            kind: 'delegate', routeId: route.id, engine: 'rest', model: route.model, tier: effectiveTier,
+            status: 'ok', durationMs: Date.now() - startedAt,
+            inputTokens: r.usage?.prompt_tokens || estimateTokens(routeTask),
+            outputTokens: r.usage?.completion_tokens || estimateTokens(r.text),
+            reasoningTokens: r.usage?.reasoning_tokens || 0,
+            cachedTokens: r.usage?.cached_tokens || 0,
+            tokensEstimated: !r.usage,
+            rateLimitHeaders: r.rateLimitHeaders || null,
+          });
+          appendProgressSafe(progressPath, `- [${stamp()}] DONE ${route.id} (${Date.now() - startedAt} ms)`, secrets);
+          const post = await runPostCompletionPipeline({
+            cfg, cwd, route, engineCfg: null, engineName: 'rest', rawText: r.text, allowEdits: false,
+            allowProtected: false, bugbotMode: 'off', maxFixRounds: 0, memoryMode,
+            confidentialOnly: args.confidential_only === true,
+            intent: String(args.task_description || '').slice(0, 400),
+            secrets, progressPath, effectiveTier, routeEffort, routeContext, stallTimeoutMs,
+          });
+          return text(header(effectiveRoute, attempts, {}, progressPath, snapshotRef) + post.text + (routeFamily(route) === 'gemini' && geminiBudgetWarnNote ? `\n\n${geminiBudgetWarnNote}` : ''));
+        }
+        const rType = r.reasonType || (r.skipped ? 'skipped' : 'error');
+        if (!r.skipped) {
+          recordUsageEvent({
+            kind: 'delegate', routeId: route.id, engine: 'rest', model: route.model, tier: effectiveTier,
+            status: 'error', durationMs: Date.now() - startedAt, reasonType: rType, limitKind: r.limitKind || null,
+            inputTokens: estimateTokens(routeTask), outputTokens: 0, tokensEstimated: true,
+            rateLimitHeaders: r.rateLimitHeaders || null,
+          });
+        }
+        attempts.push(`- ${route.id} [${rType}${r.limitKind ? '/' + r.limitKind : ''}]: ${r.skipped ? 'pominięto — ' : ''}${r.reason}`);
+        last.status = 'error';
+        last.reasonType = rType;
+        last.limitKind = r.limitKind || null;
+        const restLastOutput = r.partialText ? String(r.partialText).slice(-HANDOFF_TAIL_CHARS) : '';
+        const restGStatus = gitStatusShort(cwd);
+        recordFailure(route, rType, r.reason, { limitKind: r.limitKind, lastOutput: r.partialText || '', gitStatus: restGStatus });
+        emitActiveNote(taskId, `handoff: ${route.label || route.id} → ${rType}${r.limitKind ? '/' + r.limitKind : ''}`);
+        appendProgressSafe(progressPath, `- [${stamp()}] FAILED ${route.id} (${rType}${r.limitKind ? '/' + r.limitKind : ''}: ${r.reason})`, secrets);
+        appendProgressSafe(
+          progressPath,
+          `\n### Handoff after ${route.id} (${rType}${r.limitKind ? '/' + r.limitKind : ''}: ${r.reason})\n` +
+          (restGStatus ? `- Git status:\n\`\`\`\n${restGStatus}\n\`\`\`\n` : '') +
+          (restLastOutput ? `- Partial output:\n${restLastOutput}\n` : ''),
+          secrets,
+        );
+        log('REST failed', route.id, rType, r.reason);
+      } else {
+        attempts.push(`- ${route.id}: nieznany typ ${route.type}`);
+      }
+    }
+    return text(`Wszystkie trasy zawiodły:\n${attempts.join('\n')}${progressPath ? `\n\nPlik postępu: ${progressPath}` : ''}\n\nUżyj natywnego subagenta fast-scout (flash) lub kontynuuj bezpośrednio w Antigravity.`, true);
+  } finally {
+    activeTasks.delete(taskId);
+    if (last) {
+      recentRuns.unshift({
+        routeId: last.routeId, engine: last.engine, model: last.model, label: last.label,
+        status: last.status === 'running' ? 'error' : last.status,
+        durationMs: Date.now() - last.startedAt,
+        finishedAt: new Date().toISOString(),
+        taskPreview,
+        appliedEffort: last.appliedEffort || null,
+        appliedContextWindow: last.appliedContextWindow || null,
+        reasonType: last.reasonType || null,
+        limitKind: last.limitKind || null,
+        progressPath: progressPath || null,
+      });
+      if (recentRuns.length > 8) recentRuns.length = 8;
+    }
+  }
+}
+
+async function verifyMemoryCandidatesViaRoutine(cfg, candidates, cwd, secretValues, { confidentialOnly = false } = {}) {
+  if (!candidates.length) return [];
+  const cds = getAllCooldowns();
+  const routineRest = selectRoutes(cfg, {
+    tier: 'routine',
+    mode: 'rest_only',
+    confidentialOnly,
+    cooldowns: cds,
+  });
+  const nonOrFallback = selectRoutes(cfg, {
+    tier: 'reviewer',
+    mode: 'rest_only',
+    confidentialOnly,
+    cooldowns: cds,
+  }).filter((r) => !/openrouter/i.test(r.id) && !routineRest.includes(r));
+  const routes = [...routineRest.slice(0, 3), ...nonOrFallback.slice(0, 2)];
+  if (!routes.length) return [];
+  const prompt =
+    'Verify each proposed repository memory note. Reply with one line per item: `1: APPROVE` or `1: REJECT (<reason>)`. ' +
+    'Approve ONLY concrete, durable, non-trivial technical facts/traps (reject generic chatter or guesses):\n' +
+    candidates.map((c, i) => `${i + 1}. ${c}`).join('\n');
+  for (const route of routes) {
+    const t0 = Date.now();
+    const r = await callRest({ route: { ...route, timeoutMs: 25000 }, task: prompt, cwd, filePaths: [], reasoningEffort: 'low', maxFileChars: 10000 });
+    recordUsageEvent({
+      kind: 'memory_verify', routeId: route.id, engine: 'rest', model: route.model, tier: 'routine',
+      status: r.ok ? 'ok' : 'error', durationMs: Date.now() - t0,
+      inputTokens: r.usage?.prompt_tokens || estimateTokens(prompt),
+      outputTokens: r.usage?.completion_tokens || estimateTokens(r.text || ''),
+      tokensEstimated: !r.usage, savedAgyTurn: true,
+    }, { skipCooldown: true });
+    if (r.ok) {
+      const approved = [];
+      for (let i = 0; i < candidates.length; i++) {
+        const re = new RegExp(`^\\s*(?:[-*]\\s*)?${i + 1}\\s*[:.)-]?\\s*APPROVE\\b`, 'im');
+        if (re.test(r.text)) approved.push(candidates[i]);
+      }
+      return approved;
+    }
+  }
+  return [];
+}
+
+async function runPostCompletionPipeline({
+  cfg, cwd, route, engineCfg, engineName, rawText, allowEdits, allowProtected,
+  bugbotMode, maxFixRounds, memoryMode, confidentialOnly, intent,
+  secrets, progressPath, effectiveTier, routeEffort, routeContext, stallTimeoutMs,
+}) {
+  const { candidates, strippedText } = memoryMode === 'read_auto'
+    ? extractMemoryCandidates(rawText, secrets)
+    : { candidates: [], strippedText: rawText };
+  const deduped = candidates.length ? dedupCandidates(candidates).accepted : [];
+
+  const isGitRepo = fs.existsSync(path.join(cwd, '.git'));
+  const changed = isGitRepo && allowEdits ? getChangedFiles(cwd) : [];
+  const shouldRunBugbot = bugbotMode !== 'off' && allowEdits && isGitRepo && changed.length > 0;
+
+  if (!shouldRunBugbot) {
+    let memNote = '';
+    if (deduped.length) {
+      const approved = await verifyMemoryCandidatesViaRoutine(cfg, deduped, cwd, secrets, { confidentialOnly });
+      if (approved.length) {
+        const saved = rememberApprovedCandidates(approved, { cwd, secretValues: secrets });
+        if (saved.saved.length) {
+          memNote = `\n\n> [mnemon] Zapisano automatycznie ${saved.saved.length} zweryfikowanych faktów (importance=2, 0 tur AGY).`;
+          appendProgressSafe(progressPath, `- [${stamp()}] MNEMON saved ${saved.saved.length} insights`, secrets);
+        }
+      }
+    }
+    return { text: strippedText + memNote };
+  }
+
+  const notes = [];
+  const effectivePermissionPolicy = resolvePermissionPolicy(cfg, effectiveTier);
+  let fixRoundsUsed = 0;
+  let gate = runQualityGate({ cwd, secretValues: secrets });
+  appendProgressSafe(progressPath, `- [${stamp()}] BUGBOT W1 (${gate.ok ? 'PASS' : 'FAIL'}, ${gate.changedFiles.length} files)`, secrets);
+
+  // Auto-fix loop for Layer 1 failures (0 AGY turns!)
+  while (!gate.ok && !gate.secretBlocked && engineCfg && fixRoundsUsed < maxFixRounds) {
+    fixRoundsUsed++;
+    const fixPrompt =
+      `Warstwa 1 (deterministyczna bramka jakości) wykryła błędy w Twoich zmianach. Napraw je i nie ruszaj niepowiązanych plików:\n\n${gate.summary}`;
+    appendProgressSafe(progressPath, `- [${stamp()}] BUGBOT W1 auto-fix round ${fixRoundsUsed} on ${route.id}`, secrets);
+    const t0 = Date.now();
+    const fixRes = await runAcp({
+      route, acpCfg: engineCfg, task: fixPrompt, cwd,
+      allowEdits: true, allowProtected, filePaths: gate.changedFiles.slice(0, 15),
+      reasoningEffort: routeEffort, contextWindow: routeContext, stallTimeoutMs,
+      extraSecrets: secrets, permissionPolicy: effectivePermissionPolicy, progressPath,
+    });
+    if (fixRes.status === 'needs_decision') {
+      cancelPausedSession(fixRes.sessionId);
+      appendProgressSafe(progressPath, `- [${stamp()}] BUGBOT W1 auto-fix paused for permission (cancelled)${fixRes.pauseReason ? ` — ${fixRes.pauseReason}` : ''}`, secrets);
+      break;
+    }
+    recordUsageEvent({
+      kind: 'fix_loop', routeId: route.id, engine: engineName, model: route.model, tier: effectiveTier,
+      status: fixRes.status === 'ok' ? 'ok' : 'error', durationMs: Date.now() - t0,
+      inputTokens: estimateTokens(fixPrompt), outputTokens: estimateTokens(fixRes.text || ''),
+      tokensEstimated: true, savedAgyTurn: true,
+    });
+    if (fixRes.status !== 'ok') break;
+    gate = runQualityGate({ cwd, secretValues: secrets });
+    appendProgressSafe(progressPath, `- [${stamp()}] BUGBOT W1 re-check after round ${fixRoundsUsed}: ${gate.ok ? 'PASS' : 'FAIL'}`, secrets);
+  }
+
+  notes.push(gate.summary);
+
+  let review = null;
+  let memSavedCount = 0;
+  let w2FixRan = false;
+  if (bugbotMode === 'auto' && gate.ok && !gate.secretBlocked) {
+    review = await runDiffReview({
+      cfg, cwd, intent, authorRoute: route, confidentialOnly,
+      memoryCandidates: deduped, secretValues: secrets,
+      cooldowns: getAllCooldowns(),
+      onUsage: (ev) => recordUsageEvent(ev),
+    });
+    appendProgressSafe(progressPath, `- [${stamp()}] BUGBOT W2 (${review.routeId || 'skip'}: blocking=${review.blocking?.length || 0}, shouldFix=${review.shouldFix?.length || 0})`, secrets);
+
+    if (review.memoryApproved?.length) {
+      const saved = rememberApprovedCandidates(review.memoryApproved, { cwd, secretValues: secrets });
+      memSavedCount = saved.saved.length;
+      if (memSavedCount) appendProgressSafe(progressPath, `- [${stamp()}] MNEMON saved ${memSavedCount} W2-verified insights`, secrets);
+    }
+
+    // 1 auto-fix round for W2 Blocking findings + re-run W1 (0 AGY turns!)
+    if (review.ok && !review.skipped && review.blocking?.length && engineCfg && fixRoundsUsed < maxFixRounds) {
+      fixRoundsUsed++;
+      const fixPrompt =
+        `Warstwa 2 (cross-model Bugbot: ${review.routeId}) znalazła błędy Blocking w Twoim diffie. Napraw wyłącznie poniższe problemy:\n\n` +
+        review.blocking.map((b) => `- ${b}`).join('\n');
+      appendProgressSafe(progressPath, `- [${stamp()}] BUGBOT W2 auto-fix round ${fixRoundsUsed} on ${route.id}`, secrets);
+      const t0 = Date.now();
+      const fixRes = await runAcp({
+        route, acpCfg: engineCfg, task: fixPrompt, cwd,
+        allowEdits: true, allowProtected, filePaths: gate.changedFiles.slice(0, 15),
+        reasoningEffort: routeEffort, contextWindow: routeContext, stallTimeoutMs,
+        extraSecrets: secrets, permissionPolicy: effectivePermissionPolicy, progressPath,
+      });
+      if (fixRes.status === 'needs_decision') {
+        cancelPausedSession(fixRes.sessionId);
+        appendProgressSafe(progressPath, `- [${stamp()}] BUGBOT W2 auto-fix paused for permission (cancelled)${fixRes.pauseReason ? ` — ${fixRes.pauseReason}` : ''}`, secrets);
+      } else {
+        recordUsageEvent({
+          kind: 'fix_loop', routeId: route.id, engine: engineName, model: route.model, tier: effectiveTier,
+          status: fixRes.status === 'ok' ? 'ok' : 'error', durationMs: Date.now() - t0,
+          inputTokens: estimateTokens(fixPrompt), outputTokens: estimateTokens(fixRes.text || ''),
+          tokensEstimated: true, savedAgyTurn: true,
+        });
+        if (fixRes.status === 'ok') {
+          w2FixRan = true;
+          gate = runQualityGate({ cwd, secretValues: secrets });
+          notes.push(
+            `\n### Ponowna Warstwa 1 po poprawce W2 (${gate.ok ? 'PASS' : 'FAIL — WYMAGA UWAGI AGY'})\n${gate.summary}`,
+          );
+        }
+      }
+    }
+
+    if (review.ok && !review.skipped) {
+      const sameFamWarn = review.sameFamilyFallback ? ' · ⚠️ FALLBACK NA RODZINĘ AUTORA' : '';
+      const fixNote = w2FixRan ? ' *(wykonano automatyczną rundę naprawczą po tym przeglądzie)*' : '';
+      notes.push(
+        `\n### Warstwa 2 — Cross-Model Review (${review.routeId} · rodzina: ${review.family}, wykluczono: ${review.excludedFamily || 'brak'}${sameFamWarn}, ${review.durationMs} ms)${fixNote}\n` +
+        (review.noIssues ? '✅ `NO_ISSUES`' : review.reviewBody),
+      );
+    } else if (!review.ok) {
+      notes.push(`\n### Warstwa 2 — Pominięto/Błąd\n${review.reason}`);
+    }
+  } else if (gate.ok && !gate.secretBlocked && deduped.length) {
+    // Only verify & save memory candidates when Layer 1 passed (never persist notes from broken runs)
+    const approved = await verifyMemoryCandidatesViaRoutine(cfg, deduped, cwd, secrets, { confidentialOnly });
+    if (approved.length) memSavedCount = rememberApprovedCandidates(approved, { cwd, secretValues: secrets }).saved.length;
+  }
+
+  if (memSavedCount) {
+    notes.push(`\n> [mnemon] Zapisano automatycznie ${memSavedCount} zweryfikowanych faktów (importance=2, 0 tur AGY).`);
+  }
+  if (fixRoundsUsed) {
+    notes.push(`> [bugbot] Wykonano ${fixRoundsUsed} automatycznych rund naprawczych wewnątrz routera (0 dodatkowych tur AGY).`);
+  }
+
+  return { text: `${strippedText}\n\n---\n${notes.join('\n')}` };
+}
+
+function header(route, attempts, r = {}, progressPath = null, snapshotRef = null) {
+  const kind = route.type === 'acp' ? `ACP${route.engine ? ' · ' + route.engine : ''}` : 'REST';
+  let h = `### Wynik: ${route.label || route.id} [${kind} · ${route.model}]\n`;
+  const applied = [];
+  if (r.appliedEffort) applied.push(`effort: ${r.appliedEffort}`);
+  if (r.appliedContextWindow) applied.push(`kontekst: ${r.appliedContextWindow}`);
+  if (applied.length) h += `Ustawienia: ${applied.join(' · ')}\n`;
+  if (route.goalTimeoutMs) h += `Goal mode: timeout ${route.goalTimeoutMs} ms\n`;
+  if (r.limitKind) h += `Wykryty limit: ${r.limitKind}\n`;
+  if (snapshotRef) h += `> Pre-edit snapshot: ${snapshotRef}\n`;
+  if (progressPath) h += `Plik postępu: ${progressPath}\n`;
+  if (attempts.length) h += `Wcześniejsze próby:\n${attempts.join('\n')}\n`;
+  return h + '\n';
+}
+
+// Secret-free snapshot (only env var NAMES + booleans).
+async function buildRouterState() {
+  const cfg = loadConfig(CONFIG_PATH);
+  const routes = [];
+  let rank = 1;
+  for (const r of cfg.cascade) {
+    routes.push({
+      rank: rank++, id: r.id, enabled: r.enabled !== false, type: r.type, engine: r.engine || (r.type === 'acp' ? 'commandcode' : 'rest'),
+      label: r.label || r.id, model: r.model,
+      baseUrl: r.baseUrl || null, apiKeyEnv: r.apiKeyEnv || null,
+      keySet: r.type === 'openai_chat' ? Boolean(process.env[r.apiKeyEnv]) : null,
+      localHealthCheck: Boolean(r.localHealthCheck),
+      localOnline: r.localHealthCheck ? await probeTcpPort(r.baseUrl, 800) : null,
+      aliases: r.aliases || [], tags: r.tags || [], timeoutMs: r.timeoutMs || 60000,
+      defaultEffort: r.defaultEffort || null,
+      defaultContextWindow: r.defaultContextWindow || null,
+    });
+  }
+  const enginesAvailable = {};
+  for (const name of Object.keys(cfg.acpEngines || { commandcode: cfg.acp })) {
+    const engine = resolveAcpEngine(cfg, name);
+    enginesAvailable[name] = Boolean(engine.cliScript && fs.existsSync(engine.cliScript));
+  }
+  if (!Object.keys(enginesAvailable).length) {
+    enginesAvailable.commandcode = Boolean(cfg.acp.cliScript && fs.existsSync(cfg.acp.cliScript));
+  }
+  const tiers = {};
+  for (const name of TIER_NAMES) {
+    const t = cfg.tiers?.[name];
+    tiers[name] = {
+      name,
+      label: t?.label || name,
+      description: t?.description || '',
+      fallbackTier: t?.fallbackTier || null,
+      permissionPolicy: (t?.permissionPolicy && VALID_PERMISSION_POLICIES.has(t.permissionPolicy)) ? t.permissionPolicy : 'inherit',
+      routes: Array.isArray(t?.routes) ? t.routes.filter((id) => routes.some((r) => r.id === id)) : [],
+    };
+  }
+  const usageToday = readUsageSummary({ period: 'today' });
+  return {
+    configPath: CONFIG_PATH,
+    configFileUri: 'file:///' + CONFIG_PATH.replace(/\\/g, '/'),
+    cliScript: cfg.acp.cliScript,
+    cliAvailable: fs.existsSync(cfg.acp.cliScript),
+    acpPermissionPolicy: resolvePermissionPolicy(cfg, null),
+    enginesAvailable,
+    pausedSessionsCount: pausedSessions.size,
+    updatedAt: new Date().toISOString(),
+    activeTasks: [...activeTasks.values()],
+    recentRuns: [...recentRuns],
+    routes,
+    tiers,
+    cooldowns: getAllCooldowns(),
+    usageToday: usageToday.totals,
+    budgets: { gemini: computeMonthlyBudgetStatus(cfg, { family: 'gemini' }) },
+  };
+}
+
+async function listModels() {
+  const st = await buildRouterState();
+  const engineLine = Object.entries(st.enginesAvailable).map(([n, ok]) => `${n}: ${ok ? 'OK' : 'BRAK'}`).join(' · ');
+  const lines = [`Config: ${st.configPath}`, `Command Code CLI: ${st.cliAvailable ? 'OK' : 'BRAK'} (${st.cliScript})`, `Silniki ACP: ${engineLine}`, `Uprawnienia ACP: ${st.acpPermissionPolicy}`, ''];
+  lines.push('| # | id | typ | silnik | model | enabled | klucz (env) | lokalna usługa |', '|---|----|-----|--------|-------|---------|-------------|----------------|');
+  for (const r of st.routes) {
+    const key = r.type === 'openai_chat' ? `${r.apiKeyEnv}=${r.keySet ? 'ustawiony' : 'BRAK'}` : '— (BYOK)';
+    const local = r.localHealthCheck ? (r.localOnline ? 'online' : 'offline') : '—';
+    lines.push(`| ${r.rank} | ${r.id} | ${r.type} | ${r.engine} | ${r.model} | ${r.enabled} | ${key} | ${local} |`);
+  }
+  return withState(lines.join('\n'), st);
+}
+
+const ENV_NAME = /^[A-Z][A-Z0-9_]{2,}$/;
+
+function manage(args) {
+  const cfg = loadConfig(CONFIG_PATH);
+  const find = (id) => cfg.cascade.find((r) => r.id === id);
+  switch (args.action) {
+    case 'add_route': {
+      const r = args.route;
+      if (!r || !r.id || !r.type || !r.model) return text('route wymaga id, type, model.', true);
+      if (!['acp', 'openai_chat'].includes(r.type)) return text('type: acp | openai_chat.', true);
+      if (find(r.id)) return text(`Trasa ${r.id} już istnieje.`, true);
+      if (r.type === 'openai_chat') {
+        if (!r.baseUrl || !r.apiKeyEnv) return text('openai_chat wymaga baseUrl i apiKeyEnv.', true);
+        if (!ENV_NAME.test(r.apiKeyEnv)) return text('apiKeyEnv musi być NAZWĄ zmiennej środowiskowej (np. MY_API_KEY), nie samym kluczem.', true);
+      }
+      cfg.cascade.push({ enabled: true, aliases: [], tags: [], timeoutMs: 60000, ...r });
+      break;
+    }
+    case 'remove_route': {
+      const i = cfg.cascade.findIndex((r) => r.id === args.id);
+      if (i < 0) return text(`Brak trasy ${args.id}.`, true);
+      cfg.cascade.splice(i, 1);
+      if (cfg.tiers && typeof cfg.tiers === 'object') {
+        for (const t of Object.values(cfg.tiers)) {
+          if (Array.isArray(t?.routes)) t.routes = t.routes.filter((id) => id !== args.id);
+        }
+      }
+      break;
+    }
+    case 'toggle_route': {
+      const r = find(args.id);
+      if (!r) return text(`Brak trasy ${args.id}.`, true);
+      r.enabled = typeof args.enabled === 'boolean' ? args.enabled : r.enabled === false;
+      break;
+    }
+    case 'reorder_cascade': {
+      const order = args.order || [];
+      const picked = order.map(find).filter(Boolean);
+      cfg.cascade = [...picked, ...cfg.cascade.filter((r) => !picked.includes(r))];
+      break;
+    }
+    case 'set_default_acp_model': {
+      const r = cfg.cascade.find((x) => x.type === 'acp' && (x.id === args.model_id || x.model === args.model_id));
+      if (!r) return text(`Brak trasy ACP: ${args.model_id}.`, true);
+      cfg.cascade = [r, ...cfg.cascade.filter((x) => x !== r)];
+      break;
+    }
+    case 'reorder_tier': {
+      const tName = args.tier;
+      if (!tName || !cfg.tiers?.[tName]) return text(`Nieznany tier: ${tName}.`, true);
+      const valid = (args.order || []).filter((id) => Boolean(find(id)));
+      const existing = cfg.tiers[tName].routes || [];
+      cfg.tiers[tName].routes = [...valid, ...existing.filter((id) => !valid.includes(id))];
+      break;
+    }
+    case 'assign_tier_route': {
+      const tName = args.tier;
+      if (!tName || !cfg.tiers?.[tName]) return text(`Nieznany tier: ${tName}.`, true);
+      if (!find(args.id)) return text(`Brak trasy ${args.id}.`, true);
+      const list = cfg.tiers[tName].routes || (cfg.tiers[tName].routes = []);
+      if (!list.includes(args.id)) list.push(args.id);
+      break;
+    }
+    case 'remove_tier_route': {
+      const tName = args.tier;
+      if (!tName || !cfg.tiers?.[tName]) return text(`Nieznany tier: ${tName}.`, true);
+      cfg.tiers[tName].routes = (cfg.tiers[tName].routes || []).filter((id) => id !== args.id);
+      break;
+    }
+    case 'set_tier_fallback': {
+      const tName = args.tier;
+      if (!tName || !cfg.tiers?.[tName]) return text(`Nieznany tier: ${tName}.`, true);
+      const fb = String(args.fallbackTier || '').trim();
+      if (fb && !cfg.tiers[fb]) return text(`Nieznany fallbackTier: ${fb}.`, true);
+      if (fb === tName) return text('fallbackTier nie może wskazywać na ten sam tier.', true);
+      cfg.tiers[tName].fallbackTier = fb || null;
+      break;
+    }
+    case 'clear_cooldown': {
+      if (args.id) {
+        const cleared = clearRouteCooldown(args.id);
+        return text(cleared ? `Wyczyszczono cooldown dla ${args.id}.` : `Brak aktywnego cooldownu dla ${args.id}.`);
+      }
+      const n = clearAllCooldowns({ kind: args.kind || null });
+      return text(`Wyczyszczono cooldowny (${n}${args.kind ? `, typ: ${args.kind}` : ''}).`);
+    }
+    case 'set_permission_policy': {
+      const policy = String(args.policy || '').trim();
+      const tName = args.tier ? String(args.tier).trim() : '';
+      if (tName) {
+        if (!cfg.tiers?.[tName]) return text(`Nieznany tier: ${tName}.`, true);
+        if (policy === 'inherit' || policy === '') {
+          delete cfg.tiers[tName].permissionPolicy;
+        } else if (VALID_PERMISSION_POLICIES.has(policy)) {
+          cfg.tiers[tName].permissionPolicy = policy;
+        } else {
+          return text(`Nieznana polityka uprawnień: ${policy} (dozwolone: turbo, edits_only, ask, inherit).`, true);
+        }
+      } else {
+        if (policy === 'inherit') {
+          return text('Polityka "inherit" jest dozwolona tylko przy wskazaniu konkretnego tieru (tier).', true);
+        }
+        if (!VALID_PERMISSION_POLICIES.has(policy)) {
+          return text(`Nieznana polityka uprawnień: ${policy} (dozwolone: turbo, edits_only, ask).`, true);
+        }
+        cfg.acp.permissionPolicy = policy;
+      }
+      saveConfig(CONFIG_PATH, cfg);
+      return text(`OK: set_permission_policy (${tName ? `tier ${tName}` : 'global'} -> ${tName && (policy === 'inherit' || policy === '') ? 'inherit' : policy}).`);
+    }
+    default:
+      return text(`Nieznana akcja: ${args.action}`, true);
+  }
+  saveConfig(CONFIG_PATH, cfg);
+  return text(`OK: ${args.action}. Kolejność: ${cfg.cascade.map((r) => r.id + (r.enabled === false ? '(off)' : '')).join(' > ')}`);
+}
+
+// App-only actions used by the GUI. Always returns fresh structuredContent.
+async function appAction(args) {
+  const fresh = async (extra = {}) => ({ ...(await buildRouterState()), ...extra });
+  const bad = async (m) => withState(m, await fresh({ error: m }), true);
+  const done = async (m, extra = {}) => withState(m, await fresh({ notice: m, ...extra }));
+  switch (args.action) {
+    case 'refresh':
+      return done('Odświeżono.');
+    case 'toggle': {
+      const r = manage({ action: 'toggle_route', id: args.id, enabled: args.enabled });
+      return r.isError ? bad(r.content[0].text) : done(`Przełączono ${args.id}.`);
+    }
+    case 'add_route': {
+      const r = manage({ action: 'add_route', route: args.route });
+      return r.isError ? bad(r.content[0].text) : done(`Dodano trasę ${args.route.id}.`);
+    }
+    case 'remove_route': {
+      const r = manage({ action: 'remove_route', id: args.id });
+      return r.isError ? bad(r.content[0].text) : done(`Usunięto ${args.id}.`);
+    }
+    case 'move':
+    case 'set_primary': {
+      const cfg = loadConfig(CONFIG_PATH);
+      const i = cfg.cascade.findIndex((r) => r.id === args.id);
+      if (i < 0) return bad(`Brak trasy ${args.id}.`);
+      if (args.action === 'set_primary') {
+        const [r] = cfg.cascade.splice(i, 1);
+        cfg.cascade.unshift(r);
+      } else {
+        const j = i + (args.direction === 'up' ? -1 : 1);
+        if (j < 0 || j >= cfg.cascade.length) return bad('Nie można przesunąć dalej.');
+        [cfg.cascade[i], cfg.cascade[j]] = [cfg.cascade[j], cfg.cascade[i]];
+      }
+      saveConfig(CONFIG_PATH, cfg);
+      return done(args.action === 'set_primary' ? `${args.id} ustawiono jako #1.` : `Przesunięto ${args.id}.`);
+    }
+    case 'test_route': {
+      const cfg = loadConfig(CONFIG_PATH);
+      const r = cfg.cascade.find((x) => x.id === args.id);
+      if (!r) return bad(`Brak trasy ${args.id}.`);
+      const t0 = Date.now();
+      let res;
+      if (r.type === 'openai_chat') {
+        const q = await callRest({ route: { ...r, timeoutMs: 20000 }, task: 'Reply with exactly: OK', cwd: process.cwd(), filePaths: [], maxFileChars: cfg.rest?.maxFileChars || 400000 });
+        res = { ok: q.ok, detail: q.ok ? String(q.text).slice(0, 80) : q.reason };
+      } else {
+        res = await probeAcpHandshake(resolveAcpEngine(cfg, r.engine || 'commandcode'), 15000, r);
+      }
+      const testResult = { id: r.id, ok: Boolean(res.ok), latencyMs: Date.now() - t0, detail: res.detail || '' };
+      if (testResult.ok) clearRouteCooldown(r.id);
+      return done(`Test ${r.id}: ${testResult.ok ? 'OK' : 'BŁĄD'} (${testResult.latencyMs} ms)`, { testResult });
+    }
+    case 'update_route': {
+      const cfg = loadConfig(CONFIG_PATH);
+      const r = cfg.cascade.find((x) => x.id === args.id);
+      if (!r) return bad(`Brak trasy ${args.id}.`);
+      const applyField = (field, val) => {
+        if (val === undefined || val === null) return;
+        const v = String(val).trim();
+        if (v === '' || v === 'auto') delete r[field];
+        else r[field] = v;
+      };
+      applyField('defaultEffort', args.defaultEffort);
+      applyField('defaultContextWindow', args.defaultContextWindow);
+      saveConfig(CONFIG_PATH, cfg);
+      return done(`Zaktualizowano ${args.id}.`);
+    }
+    case 'tier_move':
+    case 'tier_primary': {
+      const cfg = loadConfig(CONFIG_PATH);
+      const t = cfg.tiers?.[args.tier];
+      if (!t) return bad(`Nieznany tier: ${args.tier}.`);
+      const list = t.routes || [];
+      const i = list.indexOf(args.id);
+      if (i < 0) return bad(`Trasa ${args.id} nie należy do tieru ${args.tier}.`);
+      if (args.action === 'tier_primary') {
+        const [id] = list.splice(i, 1);
+        list.unshift(id);
+      } else {
+        const j = i + (args.direction === 'up' ? -1 : 1);
+        if (j < 0 || j >= list.length) return bad('Nie można przesunąć dalej.');
+        [list[i], list[j]] = [list[j], list[i]];
+      }
+      t.routes = list;
+      saveConfig(CONFIG_PATH, cfg);
+      return done(`Zaktualizowano kolejność tieru ${args.tier}.`);
+    }
+    case 'tier_assign': {
+      const r = manage({ action: 'assign_tier_route', tier: args.tier, id: args.id });
+      return r.isError ? bad(r.content[0].text) : done(`Dodano ${args.id} do tieru ${args.tier}.`);
+    }
+    case 'tier_remove': {
+      const r = manage({ action: 'remove_tier_route', tier: args.tier, id: args.id });
+      return r.isError ? bad(r.content[0].text) : done(`Usunięto ${args.id} z tieru ${args.tier}.`);
+    }
+    case 'tier_fallback': {
+      const r = manage({ action: 'set_tier_fallback', tier: args.tier, fallbackTier: args.fallbackTier });
+      return r.isError ? bad(r.content[0].text) : done(`Ustawiono fallback tieru ${args.tier}.`);
+    }
+    case 'get_usage': {
+      const period = args.period || '7d';
+      const summary = readUsageSummary({ period });
+      const balances = args.refreshBalances ? await fetchExternalBalances({ force: true }) : null;
+      return done(`Załadowano statystyki (${period}).`, { usageReport: summary, externalBalances: balances });
+    }
+    case 'clear_cooldown': {
+      const n = args.id ? (clearRouteCooldown(args.id) ? 1 : 0) : clearAllCooldowns({ kind: args.kind || null });
+      return done(`Odblokowano trasy (${n}).`);
+    }
+    case 'set_permission_policy': {
+      const r = manage({ action: 'set_permission_policy', policy: args.policy, tier: args.tier });
+      if (r.isError) return bad(r.content[0].text);
+      const target = args.tier ? `tieru ${args.tier}` : 'globalne ACP';
+      const label = args.policy === 'inherit' ? 'dziedziczenie globalne' : args.policy;
+      return done(`Ustawiono uprawnienia ${target}: ${label}.`);
+    }
+    default:
+      return bad(`Nieznana akcja: ${args.action}`);
+  }
+}
+
+async function handle(msg) {
+  const { id, method, params = {} } = msg;
+  const reply = (result) => id !== undefined && write({ jsonrpc: '2.0', id, result });
+  const fail = (code, message) => id !== undefined && write({ jsonrpc: '2.0', id, error: { code, message } });
+  try {
+    switch (method) {
+      case 'initialize':
+        return reply({ protocolVersion: params.protocolVersion || '2025-03-26', capabilities: { tools: {}, resources: {} }, serverInfo: { name: 'smart-hybrid-router', version: '1.1.0' } });
+      case 'notifications/initialized':
+      case 'notifications/cancelled':
+        return;
+      case 'ping':
+        return reply({});
+      case 'resources/list':
+        return reply({ resources: [{ uri: APP_URI, name: 'Smart Hybrid Router UI', description: 'Panel GUI do podglądu, testowania i zarządzania modelami Smart Hybrid Router.', mimeType: APP_MIME, _meta: { ui: { prefersBorder: false } } }] });
+      case 'resources/templates/list':
+        return reply({ resourceTemplates: [] });
+      case 'resources/read': {
+        if (params.uri !== APP_URI) return fail(-32602, `Unknown resource: ${params.uri}`);
+        const html = fs.readFileSync(APP_HTML_PATH, 'utf8');
+        return reply({ contents: [{ uri: APP_URI, mimeType: APP_MIME, text: html, _meta: { ui: { prefersBorder: false } } }] });
+      }
+      case 'tools/list':
+        return reply({ tools: TOOLS });
+      case 'tools/call': {
+        const a = params.arguments || {};
+        if (params.name === 'delegate_smart_task') return reply(await delegate(a));
+        if (params.name === 'list_router_models' || params.name === 'open_router_panel') return reply(await listModels());
+        if (params.name === 'manage_router_models') {
+          const r = manage(a);
+          if (a.action === 'set_permission_policy' && !r.isError) {
+            return reply(withState(r.content[0].text, await buildRouterState()));
+          }
+          return reply(r);
+        }
+        if (params.name === 'app_router_action') return reply(await appAction(a));
+        if (params.name === 'run_quality_gate') {
+          const cfg = loadConfig(CONFIG_PATH);
+          const res = runQualityGate({
+            cwd: a.working_directory || process.cwd(),
+            baseRef: a.base_ref || null,
+            paths: a.paths || null,
+            mode: a.mode || 'fast',
+            secretValues: secretValuesForConfig(cfg),
+          });
+          return reply(text(res.summary, !res.ok));
+        }
+        if (params.name === 'review_diff') {
+          const cfg = loadConfig(CONFIG_PATH);
+          const res = await runDiffReview({
+            cfg,
+            cwd: a.working_directory || process.cwd(),
+            baseRef: a.base_ref || null,
+            intent: a.intent || '',
+            excludeFamily: a.exclude_family || null,
+            preferredModel: a.preferred_model || null,
+            confidentialOnly: a.confidential_only === true,
+            secretValues: secretValuesForConfig(cfg),
+            cooldowns: getAllCooldowns(),
+            onUsage: (ev) => recordUsageEvent(ev),
+          });
+          if (!res.ok) return reply(text(`Warstwa 2 (review_diff) błąd: ${res.reason}`, true));
+          if (res.skipped) return reply(text(`Warstwa 2 (review_diff): pominięto (${res.reason}).`));
+          const sameFamWarn = res.sameFamilyFallback ? ' · ⚠️ FALLBACK NA RODZINĘ AUTORA' : '';
+          const out =
+            `### Warstwa 2 — Cross-Model Review (${res.routeId} · rodzina: ${res.family}, wykluczono: ${res.excludedFamily || 'brak'}${sameFamWarn}, ${res.durationMs} ms)\n\n` +
+            (res.noIssues ? '✅ `NO_ISSUES`' : res.reviewBody);
+          return reply(text(out));
+        }
+        if (params.name === 'get_router_usage') {
+          const period = a.period || '7d';
+          const summary = readUsageSummary({ period });
+          const balances = a.refresh_balances ? await fetchExternalBalances({ force: false }) : null;
+          const st = await buildRouterState();
+          return reply(withState(formatUsageMarkdown(summary, balances, st.budgets), { ...st, usageReport: summary, externalBalances: balances }));
+        }
+        return fail(-32602, `Unknown tool: ${params.name}`);
+      }
+      default:
+        return fail(-32601, `Method not found: ${method}`);
+    }
+  } catch (e) {
+    log('error', method, e?.stack || e);
+    if (method === 'tools/call') return reply(text(`Błąd serwera: ${e?.message || e}`, true));
+    return fail(-32603, String(e?.message || e));
+  }
+}
+
+function write(obj) { process.stdout.write(JSON.stringify(obj) + '\n'); }
+
+let buf = '';
+process.stdin.setEncoding('utf8');
+process.stdin.on('data', (d) => {
+  buf += d;
+  let i;
+  while ((i = buf.indexOf('\n')) >= 0) {
+    const line = buf.slice(0, i).trim();
+    buf = buf.slice(i + 1);
+    if (!line) continue;
+    let msg;
+    try { msg = JSON.parse(line); } catch { log('bad JSON on stdin'); continue; }
+    handle(msg);
+  }
+});
+const bye = () => { shutdownAllSessions(); process.exit(0); };
+process.stdin.on('end', bye);
+process.stdin.on('close', bye);
+process.on('SIGINT', bye);
+process.on('SIGTERM', bye);
+log(`ready (config: ${CONFIG_PATH})`);

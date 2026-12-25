@@ -1,0 +1,510 @@
+// Unified usage & limit tracker for smart-hybrid-router.
+// - Local JSONL ledger (runs/usage-ledger.jsonl) for 100% of router calls + saved AGY turns.
+// - In-memory cooldown & auth-expired tracking per route.
+// - On-demand official external balance/stats fetchers (OpenRouter, DeepSeek, SiliconFlow, OpenCode CLI stats).
+// Zero external deps, zero raw secrets stored or returned, windowsHide: true.
+import { execFile } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+const execFileAsync = promisify(execFile);
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const RUNS_DIR = path.join(HERE, 'runs');
+const DEFAULT_LEDGER_PATH = path.join(RUNS_DIR, 'usage-ledger.jsonl');
+const getLedgerPath = () => process.env.SMART_ROUTER_LEDGER || DEFAULT_LEDGER_PATH;
+const SUMMARY_PATH = path.join(RUNS_DIR, 'usage-summary.json');
+const BALANCE_CACHE_TTL_MS = 5 * 60 * 1000;
+
+const cooldowns = new Map(); // routeId -> { untilMs, kind, reason, updatedAt }
+let balanceCache = { fetchedAt: 0, data: null };
+let inFlightBalancePromise = null;
+
+export function estimateTokens(text) {
+  const s = String(text || '');
+  return s ? Math.max(1, Math.ceil(s.length / 4)) : 0;
+}
+
+export function getRouteCooldown(routeId) {
+  const c = cooldowns.get(routeId);
+  if (!c) return null;
+  if (c.kind !== 'auth_expired' && c.untilMs && Date.now() > c.untilMs) {
+    cooldowns.delete(routeId);
+    return null;
+  }
+  return {
+    ...c,
+    remainingSec: c.untilMs ? Math.max(0, Math.round((c.untilMs - Date.now()) / 1000)) : null,
+  };
+}
+
+export function clearRouteCooldown(routeId) {
+  return cooldowns.delete(routeId);
+}
+
+export function clearAllCooldowns({ kind = null } = {}) {
+  let cleared = 0;
+  for (const [id, c] of [...cooldowns.entries()]) {
+    if (!kind || c.kind === kind) {
+      cooldowns.delete(id);
+      cleared++;
+    }
+  }
+  return cleared;
+}
+
+export function getAllCooldowns() {
+  const out = {};
+  for (const id of [...cooldowns.keys()]) {
+    const c = getRouteCooldown(id);
+    if (c) out[id] = c;
+  }
+  return out;
+}
+
+export function recordUsageEvent(ev = {}, { ledgerPath = getLedgerPath(), skipCooldown = false } = {}) {
+  const now = Date.now();
+  const entry = {
+    ts: ev.ts || new Date(now).toISOString(),
+    kind: ev.kind || 'delegate', // delegate | review | fix_loop | memory_verify | quality_gate
+    routeId: ev.routeId || 'unknown',
+    engine: ev.engine || 'unknown',
+    model: ev.model || 'unknown',
+    tier: ev.tier || 'default',
+    status: ev.status || 'ok', // ok | error | needs_decision
+    durationMs: Number(ev.durationMs) || 0,
+    reasonType: ev.reasonType || null,
+    limitKind: ev.limitKind || null,
+    inputTokens: Number(ev.inputTokens) || 0,
+    outputTokens: Number(ev.outputTokens) || 0,
+    reasoningTokens: Number(ev.reasoningTokens) || 0,
+    cachedTokens: Number(ev.cachedTokens) || 0,
+    tokensEstimated: Boolean(ev.tokensEstimated),
+    savedAgyTurn: Boolean(ev.savedAgyTurn),
+    rateLimitHeaders: ev.rateLimitHeaders || null,
+  };
+
+  if (!skipCooldown && entry.routeId && entry.routeId !== 'unknown') {
+    if (entry.status === 'ok') {
+      cooldowns.delete(entry.routeId);
+    } else if (entry.limitKind === 'rate_limit') {
+      const retrySec = Number(entry.rateLimitHeaders?.['retry-after']) || 60;
+      cooldowns.set(entry.routeId, {
+        kind: 'rate_limit',
+        untilMs: now + Math.min(300, Math.max(15, retrySec)) * 1000,
+        reason: 'HTTP 429 / rate limit',
+        updatedAt: entry.ts,
+      });
+    } else if (entry.limitKind === 'quota') {
+      cooldowns.set(entry.routeId, {
+        kind: 'quota',
+        untilMs: now + 30 * 60 * 1000,
+        reason: 'Quota / credits exhausted',
+        updatedAt: entry.ts,
+      });
+    } else if (entry.limitKind === 'auth_expired') {
+      cooldowns.set(entry.routeId, {
+        kind: 'auth_expired',
+        untilMs: null,
+        reason: 'Session token expired — refresh login',
+        updatedAt: entry.ts,
+      });
+    }
+  }
+
+  try {
+    fs.mkdirSync(path.dirname(ledgerPath), { recursive: true });
+    fs.appendFileSync(ledgerPath, JSON.stringify(entry) + '\n', 'utf8');
+  } catch { /* non-fatal */ }
+  return entry;
+}
+
+function periodCutoffMs(period) {
+  const now = Date.now();
+  if (period === 'today') {
+    const d = new Date();
+    d.setHours(0, 0, 0, 0);
+    return d.getTime();
+  }
+  if (period === '7d') return now - 7 * 24 * 3600 * 1000;
+  if (period === '30d') return now - 30 * 24 * 3600 * 1000;
+  return 0; // 'all'
+}
+
+function emptyBucket(extra = {}) {
+  return {
+    ...extra,
+    calls: 0,
+    ok: 0,
+    errors: 0,
+    rateLimits: 0,
+    quotas: 0,
+    authExpired: 0,
+    inputTokens: 0,
+    outputTokens: 0,
+    reasoningTokens: 0,
+    cachedTokens: 0,
+    savedAgyTurns: 0,
+    totalDurationMs: 0,
+    avgDurationMs: 0,
+  };
+}
+
+function fold(bucket, ev) {
+  bucket.calls++;
+  if (ev.status === 'ok') bucket.ok++;
+  else if (ev.status === 'error') bucket.errors++;
+  if (ev.limitKind === 'rate_limit') bucket.rateLimits++;
+  if (ev.limitKind === 'quota') bucket.quotas++;
+  if (ev.limitKind === 'auth_expired') bucket.authExpired++;
+  bucket.inputTokens += Number(ev.inputTokens) || 0;
+  bucket.outputTokens += Number(ev.outputTokens) || 0;
+  bucket.reasoningTokens += Number(ev.reasoningTokens) || 0;
+  bucket.cachedTokens += Number(ev.cachedTokens) || 0;
+  if (ev.savedAgyTurn) bucket.savedAgyTurns++;
+  bucket.totalDurationMs += Number(ev.durationMs) || 0;
+}
+
+function finalize(bucket) {
+  bucket.avgDurationMs = bucket.calls ? Math.round(bucket.totalDurationMs / bucket.calls) : 0;
+  delete bucket.totalDurationMs;
+  return bucket;
+}
+
+export function readUsageSummary({ period = '7d', ledgerPath = getLedgerPath() } = {}) {
+  const cutoff = periodCutoffMs(period);
+  const totals = emptyBucket();
+  const routeMap = new Map();
+  const harnessMap = new Map();
+  const tierMap = new Map();
+
+  if (fs.existsSync(ledgerPath)) {
+    const raw = fs.readFileSync(ledgerPath, 'utf8');
+    for (const line of raw.split(/\r?\n/)) {
+      const t = line.trim();
+      if (!t) continue;
+      let ev;
+      try { ev = JSON.parse(t); } catch { continue; }
+      const tsMs = Date.parse(ev.ts || '');
+      if (cutoff && (!Number.isFinite(tsMs) || tsMs < cutoff)) continue;
+
+      fold(totals, ev);
+
+      const rk = ev.routeId || 'unknown';
+      if (!routeMap.has(rk)) routeMap.set(rk, emptyBucket({ routeId: rk, engine: ev.engine || 'unknown', model: ev.model || 'unknown' }));
+      fold(routeMap.get(rk), ev);
+
+      const hk = ev.engine || 'unknown';
+      if (!harnessMap.has(hk)) harnessMap.set(hk, emptyBucket({ engine: hk }));
+      fold(harnessMap.get(hk), ev);
+
+      const tk = ev.tier || 'default';
+      if (!tierMap.has(tk)) tierMap.set(tk, emptyBucket({ tier: tk }));
+      fold(tierMap.get(tk), ev);
+    }
+  }
+
+  const byRoute = [...routeMap.values()]
+    .map((b) => ({ ...finalize(b), cooldown: getRouteCooldown(b.routeId) }))
+    .sort((a, b) => b.calls - a.calls);
+  const byHarness = [...harnessMap.values()].map(finalize).sort((a, b) => b.calls - a.calls);
+  const byTier = [...tierMap.values()].map(finalize).sort((a, b) => b.calls - a.calls);
+
+  const summary = {
+    period,
+    updatedAt: new Date().toISOString(),
+    totals: finalize(totals),
+    byRoute,
+    byHarness,
+    byTier,
+    activeCooldowns: getAllCooldowns(),
+  };
+
+  if (ledgerPath === DEFAULT_LEDGER_PATH) {
+    try {
+      fs.mkdirSync(RUNS_DIR, { recursive: true });
+      fs.writeFileSync(SUMMARY_PATH, JSON.stringify(summary, null, 2) + '\n', 'utf8');
+    } catch { /* non-fatal */ }
+  }
+  return summary;
+}
+
+async function safeJsonGet(url, headers, timeoutMs = 6000) {
+  try {
+    const res = await fetch(url, { headers, signal: AbortSignal.timeout(timeoutMs) });
+    if (!res.ok) return { ok: false, status: res.status };
+    return { ok: true, data: await res.json() };
+  } catch (e) {
+    return { ok: false, error: e?.message || 'fetch failed' };
+  }
+}
+
+export async function fetchExternalBalances({ force = false, opencodeBin = null } = {}) {
+  if (!force && balanceCache.data && Date.now() - balanceCache.fetchedAt < BALANCE_CACHE_TTL_MS) {
+    return { ...balanceCache.data, cached: true };
+  }
+  if (inFlightBalancePromise) return inFlightBalancePromise;
+  inFlightBalancePromise = (async () => {
+  const out = { fetchedAt: new Date().toISOString(), cached: false, providers: {} };
+
+  const tasks = [];
+
+  if (process.env.OPENROUTER_API_KEY) {
+    tasks.push((async () => {
+      const headers = {
+        Authorization: `Bearer ${process.env.OPENROUTER_API_KEY}`,
+      };
+      const [k, c] = await Promise.all([
+        safeJsonGet('https://openrouter.ai/api/v1/auth/key', headers),
+        safeJsonGet('https://openrouter.ai/api/v1/credits', headers),
+      ]);
+      if (k.ok && k.data?.data) {
+        const d = k.data.data;
+        let totalCredits = null;
+        let totalUsage = null;
+        let remainingCredits = null;
+        if (c.ok && c.data?.data) {
+          const cd = c.data.data;
+          totalCredits = cd.total_credits ?? cd.totalCredits ?? null;
+          totalUsage = cd.total_usage ?? cd.totalUsage ?? null;
+          if (typeof totalCredits === 'number' && typeof totalUsage === 'number') {
+            remainingCredits = totalCredits - totalUsage;
+          } else {
+            remainingCredits = cd.remaining_credits ?? cd.remainingCredits ?? null;
+          }
+        }
+        out.providers.openrouter = {
+          ok: true,
+          usage: d.usage ?? null,
+          limit: d.limit ?? null,
+          limitRemaining: d.limit_remaining ?? null,
+          isFreeTier: Boolean(d.is_free_tier),
+          totalCredits,
+          totalUsage,
+          remainingCredits,
+        };
+      } else {
+        out.providers.openrouter = { ok: false, error: k.error || `HTTP ${k.status}` };
+      }
+    })());
+  }
+
+  if (process.env.DEEPSEEK_API_KEY) {
+    tasks.push((async () => {
+      const r = await safeJsonGet('https://api.deepseek.com/user/balance', {
+        Authorization: `Bearer ${process.env.DEEPSEEK_API_KEY}`,
+      });
+      if (r.ok && r.data) {
+        out.providers.deepseek = {
+          ok: true,
+          isAvailable: Boolean(r.data.is_available),
+          balances: (r.data.balance_infos || []).map((b) => ({
+            currency: b.currency,
+            total: b.total_balance,
+            granted: b.granted_balance,
+            toppedUp: b.topped_up_balance,
+          })),
+        };
+      } else {
+        out.providers.deepseek = { ok: false, error: r.error || `HTTP ${r.status}` };
+      }
+    })());
+  }
+
+  if (process.env.SILICONFLOW_API_KEY) {
+    tasks.push((async () => {
+      const headers = {
+        Authorization: `Bearer ${process.env.SILICONFLOW_API_KEY}`,
+      };
+      let r = await safeJsonGet('https://api.siliconflow.com/v1/user/info', headers);
+      let d = r.ok ? r.data?.data : null;
+      if (!d) {
+        const fb = await safeJsonGet('https://api.siliconflow.cn/v1/user/info', headers);
+        if (fb.ok && fb.data?.data) {
+          r = fb;
+          d = fb.data.data;
+        } else {
+          out.providers.siliconflow = { ok: false, error: 'endpoint salda nieobsługiwany' };
+          return;
+        }
+      }
+      out.providers.siliconflow = {
+        ok: true,
+        balance: d.balance ?? null,
+        chargeBalance: d.chargeBalance ?? null,
+        totalBalance: d.totalBalance ?? null,
+      };
+    })());
+  }
+
+  const ocBin = opencodeBin
+    || process.env.OPENCODE_ACP_BIN
+    || path.join(os.homedir(), 'AppData', 'Local', 'Programs', 'ai.opencode.desktop', 'resources', 'opencode-cli.exe');
+  if (fs.existsSync(ocBin)) {
+    tasks.push((async () => {
+      try {
+        const { stdout } = await execFileAsync(ocBin, ['stats', '--days', '30', '--models', '--cost', '--json'], {
+          windowsHide: true, timeout: 6000, maxBuffer: 2 * 1024 * 1024,
+        });
+        if (stdout) {
+          const j = JSON.parse(stdout);
+          out.providers.opencode = {
+            ok: true,
+            sessions: j.sessions ?? 0,
+            steps: j.steps ?? 0,
+            cost: j.cost ?? 0,
+            tokens: j.tokens || {},
+            topModels: (j.models || []).slice(0, 6).map((m) => ({
+              id: `${m.model?.providerID || ''}/${m.model?.id || ''}`,
+              steps: m.steps ?? 0,
+              input: m.tokens?.input ?? 0,
+              output: m.tokens?.output ?? 0,
+            })),
+          };
+        } else {
+          out.providers.opencode = { ok: false, error: 'empty output' };
+        }
+      } catch (e) {
+        const msg = String(e?.stderr || e?.message || 'exec failed').trim().slice(0, 120);
+        out.providers.opencode = { ok: false, error: msg };
+      }
+    })());
+  }
+
+  await Promise.all(tasks);
+  balanceCache = { fetchedAt: Date.now(), data: out };
+  return out;
+  })().finally(() => { inFlightBalancePromise = null; });
+  return inFlightBalancePromise;
+}
+
+// Estimated monthly budget guard for a paid family (default: Gemini Tier 1 via
+// dirac). Cost is computed from the local ledger for the current calendar month
+// only, priced by cfg.budgets[family].pricingPer1M[model] (fallback _default).
+// Entries belong to the family when routeId/model mentions it or engine matches
+// the family name (e.g. engine "dirac" for family "gemini").
+export function computeMonthlyBudgetStatus(cfg, { family = 'gemini', ledgerPath = getLedgerPath(), now = Date.now() } = {}) {
+  const fam = String(family || 'gemini');
+  const famLc = fam.toLowerCase();
+  const bCfg = cfg?.budgets?.[fam] || {};
+  const limitUsd = Number(bCfg.monthlyLimitUsd) || 0;
+  const plnRate = Number(bCfg.plnRate) || 4.0;
+  const warnAtPct = Number.isFinite(Number(bCfg.warnAtPct)) ? Number(bCfg.warnAtPct) : 80;
+  const softBlockAtPct = Number.isFinite(Number(bCfg.softBlockAtPct)) ? Number(bCfg.softBlockAtPct) : 100;
+  const pricing = bCfg.pricingPer1M || {};
+  const def = pricing._default || { input: 0, output: 0, cached: 0 };
+
+  const d = new Date(now);
+  const pad = (n) => String(n).padStart(2, '0');
+  const monthKey = `${d.getFullYear()}-${pad(d.getMonth() + 1)}`;
+  const monthStart = new Date(d.getFullYear(), d.getMonth(), 1).getTime();
+  const monthEnd = new Date(d.getFullYear(), d.getMonth() + 1, 1).getTime();
+
+  const belongs = (ev) => {
+    const hay = `${ev.routeId || ''} ${ev.model || ''}`.toLowerCase();
+    if (hay.includes(famLc)) return true;
+    const eng = String(ev.engine || '').toLowerCase();
+    return eng === famLc || eng.includes(famLc) || (famLc === 'gemini' && eng === 'dirac');
+  };
+
+  let calls = 0;
+  let spentUsd = 0;
+  let hasEstimatedEntries = false;
+  if (fs.existsSync(ledgerPath)) {
+    const raw = fs.readFileSync(ledgerPath, 'utf8');
+    for (const line of raw.split(/\r?\n/)) {
+      const t = line.trim();
+      if (!t) continue;
+      let ev;
+      try { ev = JSON.parse(t); } catch { continue; }
+      const tsMs = Date.parse(ev.ts || '');
+      if (!Number.isFinite(tsMs) || tsMs < monthStart || tsMs >= monthEnd) continue;
+      if (!belongs(ev)) continue;
+      calls++;
+      if (ev.tokensEstimated) hasEstimatedEntries = true;
+      const price = pricing[ev.model] || def;
+      const inputTokens = Number(ev.inputTokens) || 0;
+      const cachedTokens = Math.min(Number(ev.cachedTokens) || 0, inputTokens);
+      const nonCachedInput = Math.max(0, inputTokens - cachedTokens);
+      const outputTokens = Number(ev.outputTokens) || 0;
+      const reasoningTokens = Number(ev.reasoningTokens) || 0;
+      spentUsd += (nonCachedInput * (Number(price.input) || 0)
+        + cachedTokens * (Number(price.cached) || 0)
+        + (outputTokens + reasoningTokens) * (Number(price.output) || 0)) / 1_000_000;
+    }
+  }
+
+  const pct = limitUsd > 0 ? (spentUsd / limitUsd) * 100 : 0;
+  return {
+    family: fam,
+    monthKey,
+    calls,
+    spentUsd,
+    spentPln: spentUsd * plnRate,
+    limitUsd,
+    limitPln: limitUsd * plnRate,
+    pct,
+    hasEstimatedEntries,
+    warn: limitUsd > 0 && pct >= warnAtPct,
+    blocked: limitUsd > 0 && pct >= softBlockAtPct,
+  };
+}
+
+export function formatUsageMarkdown(summary, balances = null, budgets = null) {
+  const t = summary.totals;
+  const lines = [
+    `### Smart Hybrid Router — Zużycie i Limity (${summary.period})`,
+    `- Wywołania: **${t.calls}** (OK: ${t.ok}, błędy: ${t.errors}, rate-limit: ${t.rateLimits}, quota: ${t.quotas}, auth_expired: ${t.authExpired})`,
+    `- Tokeny (router): in **${t.inputTokens.toLocaleString()}** · out **${t.outputTokens.toLocaleString()}**${t.reasoningTokens ? ` · reasoning ${t.reasoningTokens.toLocaleString()}` : ''}`,
+    `- Zaoszczędzone tury AGY (mikro-pętla / Bugbot W1+W2 / pamięć): **${t.savedAgyTurns}**`,
+    '',
+  ];
+
+  if (summary.byRoute.length) {
+    lines.push('#### Per trasa', '| Trasa | Silnik | Wywołania | OK% | Limity | Śr. czas | Cooldown |', '|---|---|---|---|---|---|---|');
+    for (const r of summary.byRoute.slice(0, 15)) {
+      const pct = r.calls ? Math.round((r.ok / r.calls) * 100) + '%' : '—';
+      const lim = [r.rateLimits && `429:${r.rateLimits}`, r.quotas && `quota:${r.quotas}`, r.authExpired && `auth:${r.authExpired}`].filter(Boolean).join(' ') || '—';
+      const cd = r.cooldown ? `${r.cooldown.kind}${r.cooldown.remainingSec != null ? ` (${r.cooldown.remainingSec}s)` : ''}` : 'OK';
+      lines.push(`| ${r.routeId} | ${r.engine} | ${r.calls} | ${pct} | ${lim} | ${(r.avgDurationMs / 1000).toFixed(1)}s | ${cd} |`);
+    }
+    lines.push('');
+  }
+
+  if (balances?.providers && Object.keys(balances.providers).length) {
+    lines.push('#### Oficjalne salda i statystyki zewnętrzne');
+    for (const [name, info] of Object.entries(balances.providers)) {
+      if (!info.ok) {
+        lines.push(`- **${name}**: niedostępne (${info.error})`);
+        continue;
+      }
+      if (name === 'openrouter') {
+        let line = `- **OpenRouter**: usage=$${info.usage ?? '?'}, remaining=${info.limitRemaining != null ? '$' + info.limitRemaining : 'bez limitu'}, freeTier=${info.isFreeTier}`;
+        if (info.totalCredits != null || info.totalUsage != null || info.remainingCredits != null) {
+          line += `, credits=${info.remainingCredits ?? '?'} (total=${info.totalCredits ?? '?'}, used=${info.totalUsage ?? '?'})`;
+        }
+        lines.push(line);
+      } else if (name === 'deepseek') {
+        const b = (info.balances || []).map((x) => `${x.total} ${x.currency}`).join(', ') || 'brak';
+        lines.push(`- **DeepSeek**: saldo=${b} (available=${info.isAvailable})`);
+      } else if (name === 'siliconflow') {
+        lines.push(`- **SiliconFlow**: totalBalance=${info.totalBalance ?? info.balance ?? '?'}`);
+      } else if (name === 'opencode') {
+        lines.push(`- **OpenCode (30d lokalnie)**: sesje=${info.sessions}, kroki=${info.steps}, tokeny in=${info.tokens?.input ?? 0} / out=${info.tokens?.output ?? 0}, koszt=$${info.cost ?? 0}`);
+      }
+    }
+  }
+
+  const gem = budgets?.gemini;
+  if (gem) {
+    const pctTxt = Number.isFinite(gem.pct) ? gem.pct.toFixed(1) + '%' : '?%';
+    const state = gem.blocked ? '⛔ miękka blokada aktywna (trasy Gemini pomijane)' : (gem.warn ? '⚠️ próg ostrzeżenia przekroczony' : 'OK');
+    lines.push('', '#### Szacowany budżet miesięczny (Gemini Tier 1)',
+      `- Miesiąc: **${gem.monthKey}** · wywołania: **${gem.calls}** · stan: ${state}`,
+      `- Wydano (szacunek lokalny): **$${Number(gem.spentUsd || 0).toFixed(2)} / $${Number(gem.limitUsd || 0).toFixed(2)}** (~${Number(gem.spentPln || 0).toFixed(2)} zł / ${Number(gem.limitPln || 0).toFixed(2)} zł) · **${pctTxt}**`,
+      `- (szacunek lokalny — dokładne saldo sprawdzaj w Google AI Studio / Cloud Billing)${gem.hasEstimatedEntries ? ' · część wpisów z estymowanymi tokenami' : ''}`);
+  }
+  return lines.join('\n');
+}

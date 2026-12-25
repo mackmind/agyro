@@ -1,0 +1,226 @@
+// Shared mnemon memory bridge for smart-hybrid-router. Standalone build, zero external deps.
+// Zero external deps, zero AGY token overhead:
+//   - Pre-task local recall via mnemon.exe (fail-open, 0 LLM tokens).
+//   - 3-stage gated capture: deterministic secret + dedup filter -> owner verification -> importance:2 write.
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { redactSecrets } from './redact.mjs';
+
+const DEFAULT_TIMEOUT_MS = 2500;
+const STOPWORDS = new Set([
+  'the', 'and', 'for', 'with', 'from', 'that', 'this', 'into', 'your', 'have', 'will', 'when', 'only',
+  'jest', 'oraz', 'dla', 'przez', 'ktory', 'ktore', 'tego', 'jako', 'albo', 'lub', 'bez', 'przy', 'nad',
+  'pod', 'nie', 'tak', 'todo', 'fix', 'add', 'update', 'create', 'file', 'code', 'test', 'check',
+]);
+
+export const MEMORY_CAPTURE_INSTRUCTIONS =
+  '\n\n[OPCJONALNIE — WSPÓLNA PAMIĘĆ] Tylko jeśli w trakcie zadania odkryłeś trwałą, nieoczywistą pułapkę repozytorium, inwariant lub decyzję techniczną (max 2 pozycje, z konkretną nazwą pliku/komendy), dopisz na samym końcu:\n' +
+  'MEMORY_CANDIDATES:\n- <zwięzły fakt>\n' +
+  'Przy zwykłych edycjach całkowicie pomiń tę sekcję.';
+
+export function resolveMnemonBin(explicitBin = null) {
+  const candidates = [
+    explicitBin,
+    process.env.MNEMON_BIN,
+    path.join(os.homedir(), 'AppData', 'Local', 'Programs', 'mnemon', 'mnemon.exe'),
+  ].filter(Boolean);
+  for (const c of candidates) {
+    if (fs.existsSync(c)) return c;
+  }
+  return null;
+}
+
+function runMnemon(args, { mnemonBin = null, timeoutMs = DEFAULT_TIMEOUT_MS } = {}) {
+  const bin = resolveMnemonBin(mnemonBin);
+  if (!bin) return { ok: false, error: 'mnemon.exe not found' };
+  const r = spawnSync(bin, args, {
+    windowsHide: true,
+    shell: false,
+    encoding: 'utf8',
+    timeout: timeoutMs,
+    maxBuffer: 2 * 1024 * 1024,
+  });
+  if (r.error) return { ok: false, error: r.error.message };
+  if (r.status !== 0) return { ok: false, error: (r.stderr || r.stdout || `exit ${r.status}`).trim() };
+  return { ok: true, stdout: (r.stdout || '').trim() };
+}
+
+export function buildRecallQuery(cwd, taskDescription) {
+  const repoName = cwd ? path.basename(path.resolve(cwd)) : '';
+  const raw = `${repoName} ${String(taskDescription || '').slice(0, 500)}`;
+  const words = raw
+    .toLowerCase()
+    .replace(/[^a-z0-9ąćęłńóśźż._-]+/gi, ' ')
+    .split(/\s+/)
+    .filter((w) => w.length >= 3 && !STOPWORDS.has(w));
+  const unique = [];
+  for (const w of words) {
+    if (!unique.includes(w)) unique.push(w);
+    if (unique.length >= 8) break;
+  }
+  return unique.join(' ').slice(0, 120).trim();
+}
+
+function parseRecallOutput(stdout) {
+  if (!stdout) return [];
+  try {
+    const parsed = JSON.parse(stdout);
+    const arr = Array.isArray(parsed) ? parsed : (Array.isArray(parsed?.results) ? parsed.results : []);
+    return arr
+      .map((x) => ({
+        id: x.id || null,
+        content: String(x.content || x.text || '').trim(),
+        category: x.category || 'fact',
+        importance: x.importance ?? 3,
+        score: x.score ?? null,
+      }))
+      .filter((x) => x.content);
+  } catch {
+    return stdout
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter((l) => l.length > 10)
+      .slice(0, 5)
+      .map((content) => ({ id: null, content, category: 'fact', importance: 3, score: null }));
+  }
+}
+
+export function recallSharedMemory({
+  cwd = process.cwd(),
+  taskDescription = '',
+  limit = 5,
+  maxChars = 1500,
+  mnemonBin = null,
+} = {}) {
+  const query = buildRecallQuery(cwd, taskDescription);
+  if (!query) return { ok: false, query: '', count: 0, block: '', items: [] };
+  const res = runMnemon(['recall', query, '--limit', String(limit), '--readonly'], { mnemonBin });
+  if (!res.ok) return { ok: false, query, count: 0, block: '', items: [], error: res.error };
+
+  const items = parseRecallOutput(res.stdout);
+  if (!items.length) return { ok: true, query, count: 0, block: '', items: [] };
+
+  const header = '## Shared Project Memory (mnemon, read-only)\n';
+  let used = header.length;
+  const lines = [];
+  for (const item of items) {
+    const compact = item.content.replace(/\s+/g, ' ').trim();
+    const snippet = compact.length > 320 ? compact.slice(0, 317) + '…' : compact;
+    const line = `- [${item.category}] ${snippet}\n`;
+    if (used + line.length > maxChars) break;
+    lines.push(line);
+    used += line.length;
+  }
+  const block = lines.length ? `\n\n${header}${lines.join('')}` : '';
+  return { ok: true, query, count: lines.length, block, items };
+}
+
+const EPHEMERAL_RE = /^(?:i\s+(?:updated|edited|fixed|created|ran|checked)|all\s+tests\s+passed|done|completed|zaktualizowano|poprawiono|wszystkie\s+testy)/i;
+
+export function extractMemoryCandidates(text, secretValues = []) {
+  const src = String(text || '');
+  const idx = src.search(/(?:^|\n)MEMORY_CANDIDATES:\s*\n/i);
+  if (idx < 0) return { candidates: [], strippedText: src };
+
+  const strippedText = src.slice(0, idx).trimEnd();
+  const tail = src.slice(idx).replace(/^(?:\n)?MEMORY_CANDIDATES:\s*\n/i, '');
+  const lines = tail.split(/\r?\n/);
+  const candidates = [];
+
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line) {
+      if (candidates.length) break;
+      continue;
+    }
+    if (!/^[-*•]\s+/.test(line)) {
+      if (candidates.length) break;
+      continue;
+    }
+    const item = redactSecrets(line.replace(/^[-*•]\s+/, '').trim(), secretValues);
+    if (item.length < 30 || item.length > 400) continue;
+    if (/\[REDACTED/i.test(item)) continue;
+    if (/\.qoder\b/i.test(item) && /(?:write|edit|modify|save|update|append|overwrite|patch|zapis|modyfik|zmie[ńn]|nadpisz)/i.test(item)) continue;
+    if (EPHEMERAL_RE.test(item)) continue;
+    candidates.push(item);
+    if (candidates.length >= 2) break;
+  }
+  return { candidates, strippedText };
+}
+
+function tokenSet(str) {
+  return new Set(
+    String(str || '')
+      .toLowerCase()
+      .replace(/[^a-z0-9ąćęłńóśźż]+/gi, ' ')
+      .split(/\s+/)
+      .filter((w) => w.length >= 3 && !STOPWORDS.has(w)),
+  );
+}
+
+function jaccard(a, b) {
+  if (!a.size || !b.size) return 0;
+  let inter = 0;
+  for (const t of a) if (b.has(t)) inter++;
+  const union = a.size + b.size - inter;
+  return union ? inter / union : 0;
+}
+
+export function dedupCandidates(candidates, { mnemonBin = null, threshold = 0.65 } = {}) {
+  const accepted = [];
+  const dropped = [];
+  if (!Array.isArray(candidates) || !candidates.length) return { accepted, dropped };
+
+  for (const cand of candidates) {
+    const q = buildRecallQuery('', cand);
+    const res = q ? runMnemon(['recall', q, '--limit', '3', '--readonly'], { mnemonBin }) : { ok: false };
+    const existing = res.ok ? parseRecallOutput(res.stdout) : [];
+    const candTokens = tokenSet(cand);
+    let dupOf = null;
+    for (const ex of existing) {
+      if (jaccard(candTokens, tokenSet(ex.content)) >= threshold) {
+        dupOf = ex.id || 'existing';
+        break;
+      }
+    }
+    if (dupOf) dropped.push({ text: cand, reason: `duplicate (${dupOf})` });
+    else accepted.push(cand);
+  }
+  return { accepted, dropped };
+}
+
+export function rememberApprovedCandidates(candidates, {
+  cwd = process.cwd(),
+  secretValues = [],
+  mnemonBin = null,
+  dryRun = false,
+  tag = 'router-auto',
+} = {}) {
+  const saved = [];
+  const failed = [];
+  if (!Array.isArray(candidates) || !candidates.length) return { saved, failed };
+  const repo = cwd ? path.basename(path.resolve(cwd)) : 'repo';
+  const cleanTag = String(tag || 'router-auto').replace(/[^a-z0-9_-]/gi, '') || 'router-auto';
+
+  for (const raw of candidates) {
+    const clean = redactSecrets(String(raw || '').trim(), secretValues);
+    if (!clean || /\[REDACTED/i.test(clean)) {
+      failed.push({ text: raw, error: 'rejected by secret redaction' });
+      continue;
+    }
+    const content = `[${cleanTag}] (${repo}) ${clean}`;
+    if (dryRun) {
+      saved.push(content);
+      continue;
+    }
+    const res = runMnemon(['remember', content, '--cat', 'insight', '--imp', '2', '--source', 'agent', '--tags', cleanTag], {
+      mnemonBin,
+      timeoutMs: 45000,
+    });
+    if (res.ok) saved.push(content);
+    else failed.push({ text: content, error: res.error });
+  }
+  return { saved, failed };
+}

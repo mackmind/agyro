@@ -1,0 +1,15 @@
+{
+  "mnemon": {
+    "SessionStart": [
+      { "type": "command", "command": "node hooks/mnemon-hook.mjs", "timeout": 8 }
+    ],
+    "PreInvocation": [
+      { "type": "command", "command": "node hooks/mnemon-hook.mjs", "timeout": 8 }
+    ]
+  },
+  "ard": {
+    "SessionStart": [
+      { "type": "command", "command": "node hooks/ard-hook.mjs", "timeout": 8 }
+    ]
+  }
+}

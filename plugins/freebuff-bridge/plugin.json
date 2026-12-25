@@ -1,0 +1,11 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "freebuff-bridge",
+  "displayName": "Freebuff Bridge",
+  "version": "0.1.0",
+  "description": "Delegate self-contained coding tasks to a local, signed-in Freebuff agent and read the results back.",
+  "suggestedPrompts": [
+    "Have Freebuff refactor these three files and show me the diff",
+    "Ask Freebuff for a second opinion on this implementation plan"
+  ]
+}

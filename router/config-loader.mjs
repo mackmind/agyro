@@ -1,0 +1,364 @@
+// Config + helpers for smart-hybrid-router (pure Node ESM, no deps).
+import fs from 'node:fs';
+import net from 'node:net';
+import path from 'node:path';
+
+export function normalizeKey(str) {
+  return String(str ?? '').toLowerCase().replace(/[\s\-._\/\\:]+/g, '');
+}
+
+export function loadConfig(configPath) {
+  const raw = fs.readFileSync(configPath, 'utf8').replace(/^\uFEFF/, '');
+  const cfg = JSON.parse(raw);
+  if (!cfg || typeof cfg !== 'object') throw new Error('models.json: root must be an object');
+  if (!cfg.acp || typeof cfg.acp !== 'object') throw new Error('models.json: missing "acp" section');
+  if (!Array.isArray(cfg.cascade)) throw new Error('models.json: "cascade" must be an array');
+  const ids = new Set();
+  for (const r of cfg.cascade) {
+    if (!r.id || !r.type || !r.model) throw new Error(`models.json: route needs id/type/model: ${JSON.stringify(r).slice(0, 80)}`);
+    if (ids.has(r.id)) throw new Error(`models.json: duplicate route id ${r.id}`);
+    ids.add(r.id);
+    if (r.type === 'openai_chat' && (!r.baseUrl || !r.apiKeyEnv)) throw new Error(`models.json: route ${r.id} needs baseUrl + apiKeyEnv`);
+  }
+  // Validate passEnvMap (base acp + every engine): flat string->string of env var
+  // NAMES only. Antigravity/ADC credentials and literal keys are hard errors.
+  // A rejected value is never echoed into the message (it may be a literal key).
+  const passEnvEntries = [
+    ['acp', cfg.acp],
+    ...Object.entries(cfg.acpEngines || {}).map(([n, e]) => [`acpEngines.${n}`, e]),
+  ];
+  for (const [ename, ecfg] of passEnvEntries) {
+    const map = ecfg?.passEnvMap;
+    if (map === undefined || map === null) continue;
+    if (typeof map !== 'object' || Array.isArray(map)) {
+      throw new Error(`models.json: ${ename}.passEnvMap must be a flat object { TARGET_VAR: "SOURCE_VAR" }`);
+    }
+    for (const [target, source] of Object.entries(map)) {
+      if (typeof source !== 'string' || !source) {
+        throw new Error(`models.json: ${ename}.passEnvMap["${target}"] must be an env var name (non-empty string)`);
+      }
+      const tUp = String(target).toUpperCase();
+      const sUp = source.toUpperCase();
+      const isForbidden = (n) => n.startsWith('ANTIGRAVITY_') || n === 'GOOGLE_APPLICATION_CREDENTIALS';
+      if (isForbidden(sUp) || isForbidden(tUp)) {
+        throw new Error(`models.json: ${ename}.passEnvMap must not reference Antigravity/ADC credentials (target "${target}")`);
+      }
+      const looksLiteral = /AIza[0-9A-Za-z_-]{8,}/.test(source)
+        || /(?:^|[^A-Za-z0-9])(?:sk|rk|pk)-[A-Za-z0-9_-]{8,}/.test(source)
+        || /ghp_[A-Za-z0-9]{16,}/.test(source)
+        || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(source);
+      if (looksLiteral) {
+        throw new Error(`models.json: ${ename}.passEnvMap["${target}"] must be an env var NAME, not a literal key/value`);
+      }
+    }
+  }
+  if (cfg.tiers && typeof cfg.tiers === 'object') {
+    for (const [tName, tCfg] of Object.entries(cfg.tiers)) {
+      for (const rid of tCfg?.routes || []) {
+        if (!ids.has(rid)) process.stderr.write(`[router] warning: tier "${tName}" references unknown route "${rid}"\n`);
+      }
+      // Detect simple fallbackTier cycles
+      const seen = new Set([tName]);
+      let cur = tCfg?.fallbackTier || null;
+      while (cur && cfg.tiers[cur]) {
+        if (seen.has(cur)) {
+          process.stderr.write(`[router] warning: fallbackTier cycle detected at "${tName}" -> "${cur}"\n`);
+          break;
+        }
+        seen.add(cur);
+        cur = cfg.tiers[cur]?.fallbackTier || null;
+      }
+    }
+  }
+  return cfg;
+}
+
+export function saveConfig(configPath, cfg) {
+  try { fs.copyFileSync(configPath, configPath + '.bak'); } catch { /* first save */ }
+  const tmp = configPath + '.tmp';
+  fs.writeFileSync(tmp, JSON.stringify(cfg, null, 2) + '\n', 'utf8');
+  fs.renameSync(tmp, configPath);
+}
+
+function routeMatches(route, p) {
+  if (!p) return false;
+  const fields = [route.id, route.model, route.label, ...(route.aliases || [])].map(normalizeKey).filter(Boolean);
+  for (const f of fields) {
+    if (f === p) return true;
+    if (p.length >= 3 && (f.includes(p) || (f.length >= 3 && p.includes(f)))) return true;
+  }
+  return (route.tags || []).some((t) => normalizeKey(t) === p);
+}
+
+export const TIER_NAMES = ['neon', 'hydrogen', 'advanced', 'reviewer', 'coder', 'routine', 'multimodal'];
+
+export function routeFamily(route) {
+  if (!route) return 'unknown';
+  if (route.family) return normalizeKey(route.family);
+  const hay = `${route.id || ''} ${route.model || ''} ${(route.tags || []).join(' ')}`.toLowerCase();
+  if (/deepseek/.test(hay)) return 'deepseek';
+  if (/\bglm\b|glm-/.test(hay)) return 'glm';
+  if (/mistral/.test(hay)) return 'mistral';
+  if (/longcat/.test(hay)) return 'longcat';
+  if (/muse|meta-ai|meta\//.test(hay)) return 'meta';
+  if (/subq|savant/.test(hay)) return 'subq';
+  if (/nemotron|nvidia/.test(hay)) return 'nvidia';
+  if (/\bhy4\b/.test(hay)) return 'hy4';
+  if (/tinsel/.test(hay)) return 'tinsel';
+  if (/flint/.test(hay)) return 'flint';
+  if (/laguna/.test(hay)) return 'laguna';
+  if (/promo-model|ember/.test(hay)) return 'perch-promo';
+  if (/roost/.test(hay)) return 'roost';
+  if (/gemini/.test(hay)) return 'gemini';
+  return normalizeKey(route.engine || route.id || 'other');
+}
+
+export function isConfidentialUnsafe(route) {
+  const tags = (route?.tags || []).map((t) => normalizeKey(t));
+  return tags.includes('stealth') || tags.includes('logsdata');
+}
+
+export function selectRoutes(cfg, {
+  preferredModel,
+  mode = 'auto',
+  strict = false,
+  tier = null,
+  strictTier = false,
+  fallbackToCascade = false,
+  confidentialOnly = false,
+  excludeFamily = null,
+  hasImages = false,
+  cooldowns = null,
+} = {}) {
+  const byId = new Map(cfg.cascade.map((r) => [r.id, r]));
+  let effectiveTier = tier;
+  if ((!effectiveTier || effectiveTier === 'auto') && hasImages && cfg.tiers?.multimodal) {
+    effectiveTier = 'multimodal';
+  }
+
+  let routes;
+  if (effectiveTier && effectiveTier !== 'auto' && cfg.tiers && cfg.tiers[effectiveTier]) {
+    const picked = [];
+    const seen = new Set();
+    const visitedTiers = new Set();
+    let cur = effectiveTier;
+    while (cur && cfg.tiers[cur] && !visitedTiers.has(cur)) {
+      visitedTiers.add(cur);
+      const tCfg = cfg.tiers[cur];
+      for (const rid of tCfg.routes || []) {
+        if (seen.has(rid)) continue;
+        const r = byId.get(rid);
+        if (r && r.enabled !== false) {
+          seen.add(rid);
+          picked.push(r);
+        }
+      }
+      if (strictTier) break;
+      cur = tCfg.fallbackTier || null;
+    }
+    if (!strictTier && fallbackToCascade) {
+      for (const r of cfg.cascade) {
+        if (r.enabled !== false && !seen.has(r.id)) {
+          seen.add(r.id);
+          picked.push(r);
+        }
+      }
+    }
+    routes = picked;
+  } else {
+    routes = cfg.cascade.filter((r) => r.enabled !== false);
+  }
+
+  if (mode === 'acp_only') routes = routes.filter((r) => r.type === 'acp');
+  if (mode === 'rest_only') routes = routes.filter((r) => r.type === 'openai_chat');
+  if (confidentialOnly) routes = routes.filter((r) => !isConfidentialUnsafe(r));
+
+  if (excludeFamily) {
+    const ex = normalizeKey(excludeFamily);
+    const diffFamily = routes.filter((r) => routeFamily(r) !== ex);
+    if (diffFamily.length) routes = diffFamily;
+  }
+
+  const p = normalizeKey(preferredModel);
+  if (p) {
+    const hit = routes.filter((r) => routeMatches(r, p));
+    routes = strict ? hit : [...hit, ...routes.filter((r) => !hit.includes(r))];
+  }
+
+  if (cooldowns && typeof cooldowns === 'object' && Object.keys(cooldowns).length) {
+    const healthy = [];
+    const softCooled = [];
+    const hardBlocked = [];
+    for (const r of routes) {
+      const cd = cooldowns[r.id];
+      if (!cd) healthy.push(r);
+      else if (cd.kind === 'auth_expired' || cd.kind === 'quota') hardBlocked.push(r);
+      else softCooled.push(r);
+    }
+    // Prefer healthy first, then soft rate-limited; skip auth_expired/quota unless nothing else exists.
+    routes = healthy.length || softCooled.length ? [...healthy, ...softCooled] : hardBlocked;
+  }
+
+  return routes;
+}
+
+export function resolveAcpEngine(cfg, engineName = 'commandcode') {
+  const base = cfg?.acp || {};
+  const engines = cfg?.acpEngines;
+  const engineCfg = engines && typeof engines === 'object' ? engines[engineName] : undefined;
+  if (!engineCfg || typeof engineCfg !== 'object') return { engine: engineName, ...base };
+  return { engine: engineName, ...base, ...engineCfg };
+}
+
+export function buildSanitizedEnv(acpCfg, route = null) {
+  const env = { ...process.env };
+  const exact = new Set((acpCfg.stripEnvExact || []).map((s) => s.toLowerCase()));
+  const prefixes = (acpCfg.stripEnvPrefixes || []).map((s) => s.toLowerCase());
+  for (const k of Object.keys(env)) {
+    const lk = k.toLowerCase();
+    if (exact.has(lk) || prefixes.some((p) => lk.startsWith(p))) delete env[k];
+  }
+  const caKey = Object.keys(env).find((k) => k.toUpperCase() === 'NODE_EXTRA_CA_CERTS');
+  if (!caKey && acpCfg.defaultCaBundle && fs.existsSync(acpCfg.defaultCaBundle)) {
+    env.NODE_EXTRA_CA_CERTS = acpCfg.defaultCaBundle;
+  }
+  for (const [k, v] of Object.entries(acpCfg.extraEnv || {})) env[k] = String(v);
+  // Explicit passthrough: { TARGET_VAR: 'SOURCE_VAR' } read from the ORIGINAL
+  // process.env (case-insensitive on Windows), so a stripped source (e.g.
+  // GEMINI_API_KEY) can still be handed to exactly one engine under a new name.
+  // Hard fuse: Antigravity/ADC sources are always refused, even if loadConfig
+  // was bypassed. Values are never logged.
+  for (const [targetKey, sourceKey] of Object.entries(acpCfg.passEnvMap || {})) {
+    const src = String(sourceKey);
+    const up = src.toUpperCase();
+    if (up.startsWith('ANTIGRAVITY_') || up === 'GOOGLE_APPLICATION_CREDENTIALS') {
+      process.stderr.write(`[router] warning: passEnvMap refused forbidden source "${src}" -> "${targetKey}"\n`);
+      continue;
+    }
+    const actualKey = Object.keys(process.env).find((k) => k.toLowerCase() === src.toLowerCase());
+    const val = actualKey ? process.env[actualKey] : undefined;
+    if (typeof val === 'string' && val) env[targetKey] = val;
+  }
+  if (acpCfg.routeModelEnv) {
+    const m = route?.model || acpCfg.defaultModel;
+    if (m) env[acpCfg.routeModelEnv] = String(m);
+  }
+  for (const [k, v] of Object.entries(route?.extraEnv || {})) env[k] = String(v);
+  return env;
+}
+
+export function isInside(target, base) {
+  const t = path.resolve(target).toLowerCase();
+  const b = path.resolve(base).toLowerCase();
+  return t === b || t.startsWith(b.endsWith(path.sep) ? b : b + path.sep);
+}
+
+export function isProtectedPath(target, blocked = []) {
+  return blocked.some((b) => isInside(target, b));
+}
+
+const IMAGE_MIME = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
+};
+const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
+const MAX_TOTAL_IMAGE_BYTES = 20 * 1024 * 1024;
+
+export function isImagePath(p) {
+  return Object.prototype.hasOwnProperty.call(IMAGE_MIME, path.extname(String(p ?? '')).toLowerCase());
+}
+
+// Read image files as base64 with MIME detection and size caps (never decoded as UTF-8 text).
+export function loadImages(imagePaths, cwd) {
+  const images = [];
+  const notes = [];
+  if (!Array.isArray(imagePaths) || !imagePaths.length) return { images, notes };
+  let total = 0;
+  for (const p of imagePaths) {
+    const abs = path.resolve(cwd || process.cwd(), p);
+    const mimeType = IMAGE_MIME[path.extname(abs).toLowerCase()];
+    if (!mimeType) { notes.push(`pominięto (nieobsługiwany format): ${abs}`); continue; }
+    let buf;
+    try { buf = fs.readFileSync(abs); } catch (e) { notes.push(`nie można odczytać ${abs}: ${e.code || e.message}`); continue; }
+    if (buf.length > MAX_IMAGE_BYTES) { notes.push(`pominięto (${(buf.length / 1048576).toFixed(1)} MiB > 10 MiB): ${abs}`); continue; }
+    if (total + buf.length > MAX_TOTAL_IMAGE_BYTES) { notes.push(`pominięto (limit łączny 20 MiB): ${abs}`); continue; }
+    total += buf.length;
+    images.push({ path: abs, mimeType, data: buf.toString('base64') });
+  }
+  return { images, notes };
+}
+
+// ---- Secret redaction -------------------------------------------------------
+// Canonical redaction implementation lives in ./redact.mjs (bundled standalone).
+import { collectSecretValues, secretValuesForConfig, redactSecrets } from './redact.mjs';
+export { collectSecretValues, secretValuesForConfig, redactSecrets };
+
+// ---- Provider limit classification -----------------------------------------
+// Split so a handoff can say *why* a route stopped: a rate limit clears in
+// seconds, an exhausted quota does not, and a context overflow needs a
+// different task, not a different route.
+export const RATE_LIMIT_PATTERNS = /\b(429|rate[\s_-]*limit(?:ed|ing)?|too many requests|throttl(?:ed|ing)|overloaded|capacity[\s_-]*limit|temporarily unavailable|service unavailable|503)\b/i;
+// Stricter variant for prose. In stderr a bare mention of "rate limit" is a
+// diagnostic; in an agent's answer it is usually just the subject of a sentence
+// ("the rate limit config lives in line 42"), so it needs a failure word too.
+// A false positive here aborts a healthy run and burns a handoff.
+export const RATE_LIMIT_TEXT_PATTERNS = /\b(429|rate[\s_-]*limit(?:ed|ing)\b|rate[\s_-]*limit[\s_-]*(?:exceeded|reached|hit|error|surpassed)|too many requests|throttl(?:ed|ing)|overloaded|capacity[\s_-]*limit|temporarily unavailable|service unavailable|503)\b/i;
+export const QUOTA_PATTERNS = /\b(quota[\s_-]*(?:exceeded|exhausted|reached|depleted|used[\s_-]*up)|insufficient[\s_-]*(?:quota|credits?|balance)|out of credits?|credit[\s_-]*balance|billing[\s_-]*(?:limit|hard[\s_-]*limit)|usage[\s_-]*limit[\s_-]*(?:reached|exceeded)|(?:monthly|daily|weekly|plan)[\s_-]*(?:limit|quota)|(?:exceeded|exhausted|reached|depleted)[\s_-]*(?:your|the|my)?[\s_-]*(?:monthly|daily|weekly|plan)?[\s_-]*(?:quota|credits?|allowance)|payment required|402)\b/i;
+export const AUTH_EXPIRED_PATTERNS = /\b(not signed in|run [`'"]?perch login[`'"]?|session[\s_-]*expired|token[\s_-]*expired|authentication[\s_-]*(?:required|expired|failed)|invalid_grant|401\s+unauthorized)\b/i;
+export const CONTEXT_PATTERNS = /\b(context[\s_-]*(?:length|window)[\s_-]*(?:exceeded|limit)|maximum context|too many tokens|token[\s_-]*limit[\s_-]*exceeded)\b/i;
+export const LIMIT_PATTERNS = new RegExp(
+  [CONTEXT_PATTERNS.source, AUTH_EXPIRED_PATTERNS.source, QUOTA_PATTERNS.source, RATE_LIMIT_PATTERNS.source].join('|'),
+  'i',
+);
+
+// Broad set used for stderr, HTTP bodies and error strings.
+export const LIMIT_TEXT_PATTERNS = new RegExp(
+  [CONTEXT_PATTERNS.source, AUTH_EXPIRED_PATTERNS.source, QUOTA_PATTERNS.source, RATE_LIMIT_TEXT_PATTERNS.source].join('|'),
+  'i',
+);
+
+// 'context_length' | 'auth_expired' | 'quota' | 'rate_limit' | null — most specific first.
+// opts.strict: judge prose (an agent's answer) rather than a diagnostic channel.
+// In prose the phrase must *open* the message, after at most one short error
+// label: a provider echo is the whole message ("429 Too Many Requests"), while
+// "I fixed the quota exceeded handler in billing.js" is an agent describing work.
+const STRICT_PREFIX_RE = /^(?:perch\s+error|error|api\s*error|http\s*error|http|status|response|provider\s*error|upstream\s*error|exception)\s*[:=-]?\s*/i;
+const anchored = (re) => new RegExp('^(?:' + re.source + ')', re.flags.replace(/[gy]/g, ''));
+const CONTEXT_ANCHORED = anchored(CONTEXT_PATTERNS);
+const AUTH_ANCHORED = anchored(AUTH_EXPIRED_PATTERNS);
+const QUOTA_ANCHORED = anchored(QUOTA_PATTERNS);
+const RATE_TEXT_ANCHORED = anchored(RATE_LIMIT_TEXT_PATTERNS);
+
+export function classifyLimit(text, opts = {}) {
+  const t = String(text || '');
+  if (!t) return null;
+  if (!opts.strict) {
+    if (CONTEXT_PATTERNS.test(t)) return 'context_length';
+    if (AUTH_EXPIRED_PATTERNS.test(t)) return 'auth_expired';
+    if (QUOTA_PATTERNS.test(t)) return 'quota';
+    if (RATE_LIMIT_PATTERNS.test(t)) return 'rate_limit';
+    return null;
+  }
+  const body = t.trimStart().replace(STRICT_PREFIX_RE, '').trimStart();
+  if (CONTEXT_ANCHORED.test(body)) return 'context_length';
+  if (AUTH_ANCHORED.test(body)) return 'auth_expired';
+  if (QUOTA_ANCHORED.test(body)) return 'quota';
+  if (RATE_TEXT_ANCHORED.test(body)) return 'rate_limit';
+  return null;
+}
+
+export function probeTcpPort(urlStr, timeoutMs = 1000) {
+  return new Promise((resolve) => {
+    let u;
+    try { u = new URL(urlStr); } catch { return resolve(false); }
+    const port = Number(u.port) || (u.protocol === 'https:' ? 443 : 80);
+    const sock = net.connect({ host: u.hostname, port });
+    const done = (ok) => { sock.destroy(); resolve(ok); };
+    sock.setTimeout(timeoutMs, () => done(false));
+    sock.once('connect', () => done(true));
+    sock.once('error', () => done(false));
+  });
+}

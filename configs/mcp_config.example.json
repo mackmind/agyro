@@ -1,0 +1,41 @@
+{
+  "mcpServers": {
+    "agyro": {
+      "command": "node",
+      "args": ["<home>/.gemini/antigravity/mcp-servers/agyro/router/server.mjs"],
+      "env": {
+        "SMART_ROUTER_CONFIG": "<home>/.gemini/antigravity/mcp-servers/agyro/router/models.json"
+      }
+    },
+    "mem0": {
+      "command": "node",
+      "args": ["<home>/.gemini/antigravity/mcp-servers/agyro/tools/env-http-bridge/bridge.mjs"],
+      "env": {
+        "MCP_TARGET_URL": "https://mcp.mem0.ai/mcp",
+        "MCP_AUTH_HEADER_NAME": "Authorization",
+        "MCP_AUTH_PREFIX": "Bearer ",
+        "MCP_AUTH_ENV": "MEM0_API_KEY"
+      }
+    },
+    "serena": {
+      "command": "serena",
+      "args": [
+        "start-mcp-server",
+        "--context",
+        "<home>/.gemini/config/serena-readonly-lsp.yml",
+        "--language-backend",
+        "LSP",
+        "--agent-interface",
+        "tools",
+        "--headless",
+        "--project-from-cwd",
+        "--mode",
+        "planning",
+        "--mode",
+        "no-memories",
+        "--mode",
+        "no-onboarding"
+      ]
+    }
+  }
+}

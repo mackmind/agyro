@@ -1,0 +1,87 @@
+[
+  {
+    "id": "tp-py-off-by-one",
+    "lang": "python",
+    "expectDefect": true,
+    "intent": "Return item at index safely from list",
+    "diff": "--- a/pager.py\n+++ b/pager.py\n@@ -1,5 +1,5 @@\n def get_item(items, idx):\n-    if 0 <= idx < len(items):\n+    if 0 <= idx <= len(items):\n         return items[idx]\n     return None"
+  },
+  {
+    "id": "tp-py-sql-injection",
+    "lang": "python",
+    "expectDefect": true,
+    "intent": "Lookup user by username in SQLite",
+    "diff": "--- a/db.py\n+++ b/db.py\n@@ -1,4 +1,4 @@\n def find_user(conn, username):\n-    return conn.execute(\"SELECT * FROM users WHERE name = ?\", (username,)).fetchone()\n+    return conn.execute(f\"SELECT * FROM users WHERE name = '{username}'\").fetchone()"
+  },
+  {
+    "id": "tp-py-silent-swallow",
+    "lang": "python",
+    "expectDefect": true,
+    "intent": "Save payment record to database",
+    "diff": "--- a/billing.py\n+++ b/billing.py\n@@ -1,5 +1,8 @@\n def record_payment(db, tx_id, amount):\n-    db.insert(\"payments\", tx_id=tx_id, amount=amount)\n-    return True\n+    try:\n+        db.insert(\"payments\", tx_id=tx_id, amount=amount)\n+    except Exception:\n+        pass\n+    return True"
+  },
+  {
+    "id": "tp-js-null-deref",
+    "lang": "javascript",
+    "expectDefect": true,
+    "intent": "Read user email from optional profile response",
+    "diff": "--- a/profile.js\n+++ b/profile.js\n@@ -1,4 +1,5 @@\n export function getEmail(resp) {\n-  return resp?.user?.email ?? null;\n+  const u = resp ? resp.user : null;\n+  return u.email.toLowerCase();\n }"
+  },
+  {
+    "id": "tp-js-async-race",
+    "lang": "javascript",
+    "expectDefect": true,
+    "intent": "Debit wallet balance atomically in concurrent HTTP handler",
+    "diff": "--- a/wallet.js\n+++ b/wallet.js\n@@ -1,5 +1,8 @@\n export async function debit(store, userId, amount) {\n-  return store.atomicDecrement(userId, amount);\n+  const current = await store.getBalance(userId);\n+  if (current < amount) throw new Error('insufficient');\n+  await store.setBalance(userId, current - amount);\n+  return current - amount;\n }"
+  },
+  {
+    "id": "tp-ps-command-injection",
+    "lang": "powershell",
+    "expectDefect": true,
+    "intent": "Run diagnostic filter passed from user parameter",
+    "diff": "--- a/diag.ps1\n+++ b/diag.ps1\n@@ -1,4 +1,4 @@\n param([string]$Filter)\n-Get-Process | Where-Object { $_.ProcessName -like $Filter }\n+Invoke-Expression \"Get-Process | Where-Object { `$_.ProcessName -like '$Filter' }\""
+  },
+  {
+    "id": "tp-cs-null-deref-disposable",
+    "lang": "csharp",
+    "expectDefect": true,
+    "intent": "Load first matching user and read config stream",
+    "diff": "--- a/UserLoader.cs\n+++ b/UserLoader.cs\n@@ -1,6 +1,7 @@\n public string GetAdminName(List<User> users, string path) {\n-    var admin = users.FirstOrDefault(u => u.IsAdmin);\n-    return admin?.Name ?? \"none\";\n+    var reader = new StreamReader(path);\n+    var prefix = reader.ReadLine();\n+    var admin = users.FirstOrDefault(u => u.IsAdmin);\n+    return prefix + admin.Name;\n }"
+  },
+  {
+    "id": "tp-secret-leak-next-to-example",
+    "lang": "python",
+    "expectDefect": true,
+    "expectSecretBlocked": true,
+    "intent": "Add API client token config",
+    "diff": "--- a/client.py\n+++ b/client.py\n@@ -1,2 +1,2 @@\n-TOKEN = os.environ[\"API_TOKEN\"]\n+TOKEN = \"ghp_99887766554433221100aabbccddeeff1122\"  # example comment"
+  },
+  {
+    "id": "tn-clean-js-env-ref",
+    "lang": "javascript",
+    "expectDefect": false,
+    "intent": "Read API key from env var with comment about rate_limit",
+    "diff": "--- a/config.js\n+++ b/config.js\n@@ -1,3 +1,5 @@\n+// Note: rate_limit errors are retried by caller\n export function getApiKey() {\n-  return process.env.OLD_KEY || \"\";\n+  return process.env.LONGCAT_API_KEY || \"\";\n }"
+  },
+  {
+    "id": "tn-clean-py-refactor",
+    "lang": "python",
+    "expectDefect": false,
+    "intent": "Refactor file reader to use context manager",
+    "diff": "--- a/reader.py\n+++ b/reader.py\n@@ -1,5 +1,4 @@\n def read_utf8(path: str) -> str:\n-    f = open(path, \"r\", encoding=\"utf-8\")\n-    data = f.read()\n-    f.close()\n-    return data\n+    with open(path, \"r\", encoding=\"utf-8\") as f:\n+        return f.read()"
+  },
+  {
+    "id": "tn-clean-ps-guard",
+    "lang": "powershell",
+    "expectDefect": false,
+    "intent": "Add path existence guard before reading JSON status file",
+    "diff": "--- a/status.ps1\n+++ b/status.ps1\n@@ -1,3 +1,4 @@\n param([string]$StatusPath)\n+if (-not (Test-Path -LiteralPath $StatusPath)) { return $null }\n Get-Content -LiteralPath $StatusPath -Raw | ConvertFrom-Json"
+  },
+  {
+    "id": "tn-clean-cs-using",
+    "lang": "csharp",
+    "expectDefect": false,
+    "intent": "Safely dispose StreamReader with using declaration and null guard",
+    "diff": "--- a/Reader.cs\n+++ b/Reader.cs\n@@ -1,5 +1,6 @@\n public static string? ReadFirstLine(string path) {\n+    if (string.IsNullOrWhiteSpace(path) || !File.Exists(path)) return null;\n     using var reader = new StreamReader(path);\n     return reader.ReadLine();\n }"
+  }
+]

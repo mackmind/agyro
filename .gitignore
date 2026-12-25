@@ -1,0 +1,13 @@
+node_modules/
+runs/
+models.json
+*.bak*
+*.tmp
+.env
+.env.*
+!.env.example
+*.log
+*.pem
+*.key
+mcp_oauth_tokens.json
+config.json

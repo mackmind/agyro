@@ -1,0 +1,114 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+export const MCP_PROFILES = ['auto', 'none', 'core', 'lsp', 'rich', 'research', 'creative', 'rust', 'go'];
+export const DEFAULT_MCP_CANONICAL_PATH = process.env.SMART_ROUTER_MCP_CANONICAL || path.join(os.homedir(), '.agents', 'mcp.canonical.json');
+export const ROUTER_MCP_NAME = 'smart-hybrid-router';
+
+const CREATIVE_EXT_RE = /\.(png|jpe?g|webp|gif|bmp|tiff?|avif|ico|svg|psd|ai|eps|fig|sketch|xcf|mp4|mov|mkv|webm|avi|wav|mp3|flac|ogg|aac|m4a|lottie|pdf|pptx?|docx?|xlsx?|eml|msg|stl|glb|gltf|step|stp|3mf|obj|blend|fbx|dae|exr|hdr|sbsar)$/i;
+
+const CREATIVE_TEXT_RE = new RegExp(
+  [
+    // Explicit ArtCraft / Forma app & suite names
+    '(?<![\\p{L}\\p{N}_])(?:artcraft|photocraft|vectorcraft|filmcraft|pdfcraft|effectcraft|anicraft|designcraft|figcraft|wordcraft|soundcraft|deckcraft|cadcraft|gridcraft|texturecraft|materialcraft|solidcraft|mailcraft|craft\\s+anything|forma(?:[-\\s]3d)?)(?![\\p{L}\\p{N}_])',
+    // Creative / media / office / 3D extensions mentioned in task description
+    '\\.(?:png|jpe?g|webp|gif|ico|svg|psd|pdf|pptx?|docx?|xlsx?|mp4|mov|mkv|webm|wav|mp3|flac|stl|glb|gltf|step|stp|3mf|obj|blend)(?![\\p{L}\\p{N}_])',
+    // Creative, graphics, media, office, and 3D/CAD intent keywords (PL + EN)
+    '(?<![\\p{L}\\p{N}_])(?:ikon[\\p{L}]*|icons?|logo|banner\\p{L}*|mockup\\p{L}*|miniatur\\p{L}*|thumbnail\\p{L}*|grafik\\p{L}*|obraz\\p{L}*|zdjęci\\p{L}*|retusz\\p{L}*|sprite\\p{L}*|favicon\\p{L}*|plakat\\p{L}*|ulotk\\p{L}*|wektor\\p{L}*|vector\\p{L}*|raster\\p{L}*|palet\\p{L}*|tekstur\\p{L}*|texture\\p{L}*|materiał\\p{L}*|pbr|3d|cad|mesh|blueprint\\p{L}*|render\\p{L}*|animacj\\p{L}*|animation\\p{L}*|wideo|video|montaż\\p{L}*|klip\\p{L}*|audio|dźwięk\\p{L}*|podcast\\p{L}*|prezentacj\\p{L}*|slajd\\p{L}*|slides?|arkusz\\p{L}*|spreadsheet\\p{L}*|pdf|diagram\\p{L}*|infografik\\p{L}*)(?![\\p{L}\\p{N}_])',
+  ].join('|'),
+  'iu'
+);
+
+export const CREATIVE_MCP_HINT =
+  '\n\n[MCP Creative aktywne: masz podłączone serwery MCP artcraft (18 aplikacji pakietu ArtCraft — zacznij od craft_list_apps -> craft_find_tools -> craft_describe_tool -> craft_call_tool) oraz forma (3D/CAD). Gdy pasują do zadania, użyj ich zamiast instalować ciężkie lokalne biblioteki.]';
+
+export function needsCreativeMcp({ taskDescription = '', filePaths = [], imagePaths = [] } = {}) {
+  if (Array.isArray(imagePaths) && imagePaths.length > 0) return true;
+  if (Array.isArray(filePaths) && filePaths.some((p) => CREATIVE_EXT_RE.test(String(p || '').trim()))) {
+    return true;
+  }
+  const text = String(taskDescription || '');
+  return text.length > 0 && CREATIVE_TEXT_RE.test(text);
+}
+
+export function toAcpMcpServer(name, server) {
+  return {
+    name,
+    command: server?.command,
+    args: Array.isArray(server?.args) ? server.args : [],
+    env: Object.entries(server?.env || {}).map(([envName, value]) => ({ name: envName, value: String(value) })),
+  };
+}
+
+function readCanonical(canonicalPath, log) {
+  try {
+    const file = canonicalPath || DEFAULT_MCP_CANONICAL_PATH;
+    if (file && fs.existsSync(file)) return JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch (e) {
+    log?.('mcp canonical read failed:', e.message);
+  }
+  return null;
+}
+
+function resolveProfileList(canonical, profileName, engineName) {
+  const listed = canonical?.profiles?.[profileName];
+  if (!Array.isArray(listed)) return null;
+  const registry = canonical?.mcpServers && typeof canonical.mcpServers === 'object' ? canonical.mcpServers : {};
+  const out = [];
+  for (const rawName of listed) {
+    const name = String(rawName || '');
+    if (!name || name.toLowerCase() === ROUTER_MCP_NAME) continue;
+    // OpenCode has native LSP (lsp: true), so serena would only duplicate it.
+    if (name === 'serena' && String(engineName).toLowerCase() === 'opencode') continue;
+    const server = registry[name];
+    if (!server || typeof server !== 'object') continue;
+    out.push(toAcpMcpServer(name, server));
+  }
+  return out;
+}
+
+function dedupeServers(list) {
+  const seen = new Set();
+  const out = [];
+  for (const srv of list) {
+    const key = String(srv?.name || '').toLowerCase();
+    if (!key || key === ROUTER_MCP_NAME || seen.has(key)) continue;
+    seen.add(key);
+    out.push(srv);
+  }
+  return out;
+}
+
+export function buildMcpServersForProfile(
+  profile,
+  {
+    memoryMode = 'read_auto',
+    effectiveTier = 'auto',
+    engineName = '',
+    canonicalPath = DEFAULT_MCP_CANONICAL_PATH,
+    taskDescription = '',
+    filePaths = [],
+    imagePaths = [],
+    buildAdvancedServers = () => [],
+    log = null,
+  } = {}
+) {
+  const p = MCP_PROFILES.includes(profile) ? profile : 'auto';
+  if (p === 'none') return [];
+
+  if (p === 'auto') {
+    const base = effectiveTier === 'advanced' ? buildAdvancedServers(memoryMode) : [];
+    if (!needsCreativeMcp({ taskDescription, filePaths, imagePaths })) {
+      return dedupeServers(base);
+    }
+    const canonical = readCanonical(canonicalPath, log);
+    const creative = resolveProfileList(canonical, 'creative', engineName) || [];
+    return dedupeServers([...base, ...creative]);
+  }
+
+  const canonical = readCanonical(canonicalPath, log);
+  const resolved = resolveProfileList(canonical, p, engineName);
+  if (!resolved) return dedupeServers(buildAdvancedServers(memoryMode));
+  return dedupeServers(resolved);
+}
