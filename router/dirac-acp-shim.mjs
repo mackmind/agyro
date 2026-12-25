@@ -166,6 +166,7 @@ async function startGeminiAdapter(upstreamBaseUrl) {
         method: req.method,
         headers,
         body: body || undefined,
+        signal: AbortSignal.timeout(Number(process.env.DIRAC_UPSTREAM_TIMEOUT_MS) || 120000),
       });
       const respHeaders = {};
       upstream.headers.forEach((v, k) => {

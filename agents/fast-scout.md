@@ -1,6 +1,6 @@
 ---
 name: fast-scout
-description: Fast, low-cost read-only codebase scout (Gemini Flash). Emergency fallback when smart-hybrid-router is unavailable, and for rapid codebase lookups.
+description: Fast, low-cost read-only codebase scout (Gemini Flash). Emergency fallback when agyro is unavailable, and for rapid codebase lookups.
 tools:
   - read_file
   - run_command

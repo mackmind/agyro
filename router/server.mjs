@@ -1,8 +1,9 @@
 // smart-hybrid-router: zero-dependency MCP stdio server (newline-delimited JSON-RPC 2.0) + MCP App UI.
 import fs from 'node:fs';
-import path from 'node:path';
-import { spawnSync } from 'node:child_process';
 import os from 'node:os';
+import path from 'node:path';
+import { spawnSync, execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { loadConfig, saveConfig, selectRoutes, TIER_NAMES, routeFamily, isProtectedPath, isImagePath, probeTcpPort, resolveAcpEngine, redactSecrets, secretValuesForConfig } from './config-loader.mjs';
 import { runAcp, resumeAcpSession, cancelPausedSession, shutdownAllSessions, pausedSessions, probeAcpHandshake, PERMISSION_POLICIES } from './acp-client.mjs';
@@ -10,22 +11,23 @@ import { callRest } from './rest-client.mjs';
 import { recallSharedMemory, MEMORY_CAPTURE_INSTRUCTIONS, extractMemoryCandidates, dedupCandidates, rememberApprovedCandidates, resolveMnemonBin } from './memory-bridge.mjs';
 import { runQualityGate, getChangedFiles } from './quality-gate.mjs';
 import { runDiffReview } from './diff-reviewer.mjs';
-import { recordUsageEvent, readUsageSummary, fetchExternalBalances, formatUsageMarkdown, estimateTokens, getAllCooldowns, clearRouteCooldown, clearAllCooldowns, computeMonthlyBudgetStatus } from './usage-tracker.mjs';
+import { recordUsageEvent, readUsageSummary, fetchExternalBalances, formatUsageMarkdown, estimateTokens, getAllCooldowns, clearRouteCooldown, clearAllCooldowns, computeMonthlyBudgetStatus, computeAllMonthlyCosts } from './usage-tracker.mjs';
 import { MCP_PROFILES, DEFAULT_MCP_CANONICAL_PATH as MCP_CANONICAL_PATH, CREATIVE_MCP_HINT, buildMcpServersForProfile } from './mcp-profiles.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
-const CONFIG_PATH = process.env.SMART_ROUTER_CONFIG || path.join(HERE, 'models.json');
+const execFileAsync = promisify(execFile);
+const CONFIG_PATH = process.env.AGYRO_CONFIG || process.env.SMART_ROUTER_CONFIG || path.join(HERE, 'models.json');
 const MARKER = '[WYMAGANA DECYZJA SUBAGENTA]';
-const APP_URI = 'ui://smart-hybrid-router/app.html';
+const APP_URI = 'ui://agyro/app.html';
 const APP_MIME = 'text/html;profile=mcp-app';
-const APP_HTML_PATH = process.env.SMART_ROUTER_APP_HTML || path.join(HERE, 'app.html');
+const APP_HTML_PATH = process.env.AGYRO_APP_HTML || process.env.SMART_ROUTER_APP_HTML || path.join(HERE, 'app.html');
 const log = (...a) => process.stderr.write('[router] ' + redactSecrets(a.join(' '), [...KNOWN_SECRETS]) + '\n');
 const KNOWN_SECRETS = new Set();
 
 // Shared safety boundaries prompt (fail-open: the router must work when the file is absent).
 let SAFETY_BOUNDARIES_PROMPT = '';
 try {
-  const agentsDir = process.env.SMART_ROUTER_AGENTS_DIR || path.join(os.homedir(), '.agents');
+  const agentsDir = process.env.AGYRO_AGENTS_DIR || process.env.SMART_ROUTER_AGENTS_DIR || path.join(os.homedir(), '.agents');
   const safetyRules = await import(pathToFileURL(path.join(agentsDir, 'tools', 'safety-rules.mjs')).href);
   if (typeof safetyRules.SAFETY_BOUNDARIES_PROMPT === 'string') SAFETY_BOUNDARIES_PROMPT = safetyRules.SAFETY_BOUNDARIES_PROMPT;
 } catch { /* safety-rules.mjs not available on this host */ }
@@ -82,7 +84,7 @@ const TOOLS = [
         file_paths: { type: 'array', items: { type: 'string' }, description: 'Istotne pliki (względem working_directory).' },
         image_paths: { type: 'array', items: { type: 'string' }, description: 'Ścieżki do obrazów (.png/.jpg/.jpeg/.webp/.gif) dla modeli z vision.' },
         preferred_model: { type: 'string', description: 'Opcjonalnie: nazwa/alias/tag, np. "deepseek v4.1 flash", "muse-spark-1.3", "longcat-2.5", "fusion", "auto", "free".' },
-        tier: { type: 'string', enum: ['auto', ...TIER_NAMES], description: 'Opcjonalny tier/kolejka modeli (neon, hydrogen, advanced, reviewer, coder, routine, multimodal). Domyślnie auto (multimodal przy obrazach, inaczej cascade/coder).' },
+        tier: { type: 'string', enum: ['auto', ...TIER_NAMES], description: 'Opcjonalny tier/kolejka modeli (neon, helium, advanced, reviewer, coder, routine, multimodal). Domyślnie auto (multimodal przy obrazach, inaczej cascade/coder).' },
         strict_tier: { type: 'boolean', description: 'Jeśli true, nie spada na fallbackTier po wyczerpaniu wybranego tieru.' },
         confidential_only: { type: 'boolean', description: 'Jeśli true, wyklucza modele stealth/logs_data (np. dla kodu komercyjnego).' },
         memory_mode: { type: 'string', enum: ['read_auto', 'read_only', 'off'], description: 'Wspólna pamięć mnemon: read_auto (recall + bramkowany auto-zapis bez AGY), read_only, off. Domyślnie read_auto.' },
@@ -123,7 +125,7 @@ const TOOLS = [
         action: { type: 'string', enum: ['add_route', 'remove_route', 'toggle_route', 'reorder_cascade', 'set_default_acp_model', 'reorder_tier', 'assign_tier_route', 'remove_tier_route', 'set_tier_fallback', 'clear_cooldown', 'set_permission_policy'] },
         route: { type: 'object', description: 'add_route: {id,type(acp|openai_chat),model,label?,baseUrl?,apiKeyEnv?,aliases?,tags?,timeoutMs?,localHealthCheck?}' },
         id: { type: 'string', description: 'remove_route / toggle_route / assign_tier_route / remove_tier_route / clear_cooldown: id trasy.' },
-        kind: { type: 'string', enum: ['rate_limit', 'quota', 'auth_expired'], description: 'clear_cooldown: opcjonalny typ cooldownu do wyczyszczenia.' },
+        kind: { type: 'string', enum: ['rate_limit', 'quota', 'auth_expired', 'model_unavailable'], description: 'clear_cooldown: opcjonalny typ cooldownu do wyczyszczenia.' },
         enabled: { type: 'boolean', description: 'toggle_route: nowy stan (domyślnie przełącz).' },
         order: { type: 'array', items: { type: 'string' }, description: 'reorder_cascade / reorder_tier: lista id w nowej kolejności.' },
         model_id: { type: 'string', description: 'set_default_acp_model: id trasy ACP lub model.' },
@@ -176,23 +178,23 @@ const TOOLS = [
   },
   {
     name: 'open_router_panel',
-    title: 'Smart Router',
+    title: 'agyro',
     description: 'Otwiera interaktywny panel GUI Smart Hybrid Router: lista modeli, status kluczy i lokalnych usług, przełączniki kaskady.',
     inputSchema: { type: 'object', properties: {} },
     _meta: {
       ui: { resourceUri: APP_URI },
-      'com.google.antigravity/ui': { entrypoints: [{ type: 'aux_pane', title: 'Smart Router' }, { type: 'global', title: 'Smart Router' }] },
+      'com.google.antigravity/ui': { entrypoints: [{ type: 'aux_pane', title: 'agyro' }, { type: 'global', title: 'agyro' }] },
     },
   },
   {
     name: 'app_router_action',
     title: 'Smart Router (akcje panelu)',
-    description: 'Tylko dla panelu GUI: refresh, toggle, move, set_primary, add_route, remove_route, test_route, update_route, set_permission_policy.',
+    description: 'Tylko dla panelu GUI: refresh, toggle, move, set_primary, add_route, remove_route, test_route, test_active, update_route, set_permission_policy.',
     inputSchema: {
       type: 'object',
       required: ['action'],
       properties: {
-        action: { type: 'string', enum: ['refresh', 'toggle', 'move', 'set_primary', 'add_route', 'remove_route', 'test_route', 'update_route', 'tier_move', 'tier_primary', 'tier_assign', 'tier_remove', 'tier_fallback', 'get_usage', 'clear_cooldown', 'set_permission_policy'] },
+        action: { type: 'string', enum: ['refresh', 'toggle', 'move', 'set_primary', 'add_route', 'remove_route', 'test_route', 'test_active', 'update_route', 'tier_move', 'tier_primary', 'tier_assign', 'tier_remove', 'tier_fallback', 'get_usage', 'clear_cooldown', 'set_permission_policy'] },
         id: { type: 'string' },
         kind: { type: 'string' },
         tier: { type: 'string' },
@@ -252,6 +254,39 @@ function applyGoalMode(task, goalMode) {
 
 // ---- Progress checkpoint files (always under smart-hybrid-router/runs, never in project/Qoder dirs) ----
 const RUNS_DIR = path.join(HERE, 'runs');
+const RUNS_PRUNE_INTERVAL_MS = 60 * 60 * 1000;
+let lastRunsPruneAt = 0;
+
+// Delete only router-generated run logs (YYYYMMDD-HHMMSS-*.md); never ledger/summary/cooldown files.
+export function pruneOldRuns(runsDir, { maxFiles = 50, maxAgeDays = 14 } = {}) {
+  const result = { removed: [] };
+  try {
+    if (!fs.existsSync(runsDir)) return result;
+    const entries = [];
+    for (const name of fs.readdirSync(runsDir)) {
+      if (!/^\d{8}-\d{6}-.*\.md$/.test(name)) continue;
+      const full = path.join(runsDir, name);
+      let st;
+      try { st = fs.statSync(full); } catch { continue; }
+      if (!st.isFile()) continue;
+      entries.push({ name, full, mtimeMs: st.mtimeMs });
+    }
+    entries.sort((a, b) => b.mtimeMs - a.mtimeMs);
+    const cutoff = maxAgeDays > 0 ? Date.now() - maxAgeDays * 24 * 3600 * 1000 : 0;
+    const keep = [];
+    const remove = (e) => {
+      try { fs.unlinkSync(e.full); result.removed.push(e.name); } catch { /* ignore */ }
+    };
+    for (const e of entries) {
+      if (cutoff && e.mtimeMs < cutoff) remove(e);
+      else keep.push(e);
+    }
+    if (keep.length > maxFiles) {
+      for (const e of keep.slice(maxFiles)) remove(e);
+    }
+  } catch { /* fail-open */ }
+  return result;
+}
 
 function slugify(text, max = 32) {
   return String(text || 'run')
@@ -283,6 +318,11 @@ function resolveProgressPath(args, cwd, cfg) {
 
 function initProgressLog(args, cwd, cfg) {
   if (args.save_progress === false) return null;
+  const nowMs = Date.now();
+  if (nowMs - lastRunsPruneAt >= RUNS_PRUNE_INTERVAL_MS) {
+    lastRunsPruneAt = nowMs;
+    try { pruneOldRuns(RUNS_DIR); } catch { /* fail-open */ }
+  }
   const progressPath = resolveProgressPath(args, cwd, cfg);
   const isNew = !fs.existsSync(progressPath);
   try {
@@ -351,7 +391,7 @@ const GIT_SNAPSHOT_SCRIPTS = [
 ];
 
 // Strictly fail-open: any missing repo/script/runtime yields null and the run continues.
-function createPreEditSnapshot(cwd, slug) {
+async function createPreEditSnapshot(cwd, slug) {
   try {
     if (!cwd || !fs.existsSync(path.join(cwd, '.git'))) return null;
     const scriptPath = GIT_SNAPSHOT_SCRIPTS.find((p) => fs.existsSync(p));
@@ -359,10 +399,19 @@ function createPreEditSnapshot(cwd, slug) {
     const label = 'router-' + slugify(slug || 'run', 40);
     const psArgs = ['-NoProfile', '-NonInteractive', '-File', scriptPath, '-RepoPath', cwd, '-Label', label];
     const opts = { windowsHide: true, timeout: 5000, encoding: 'utf8' };
-    let r = spawnSync('pwsh', psArgs, opts);
-    if (r.error && r.error.code !== 'ETIMEDOUT') r = spawnSync('powershell', psArgs, opts);
-    const out = `${r.stdout || ''}\n${r.stderr || ''}`;
-    const match = out.match(/Snapshot saved[:\s]+(refs\/\S+)/);
+    const run = async (bin) => execFileAsync(bin, psArgs, opts);
+    let out;
+    try {
+      const r = await run('pwsh');
+      out = `${r.stdout || ''}\n${r.stderr || ''}`;
+    } catch (e) {
+      if (e?.code === 'ETIMEDOUT' || e?.killed) return null;
+      try {
+        const r = await run('powershell');
+        out = `${r.stdout || ''}\n${r.stderr || ''}`;
+      } catch { return null; }
+    }
+    const match = out.match(/Snapshot\s+saved\s*:\s*(refs\/\S+)/);
     return match ? match[1] : null;
   } catch { return null; }
 }
@@ -466,7 +515,7 @@ async function delegate(args) {
 
   // Gemini Tier 1 monthly budget guard (soft block): at/above the configured
   // threshold, paid gemini-family routes are skipped so the cascade falls back
-  // (e.g. tier neon -> hydrogen -> advanced) instead of burning the $10 budget. Strict
+  // (e.g. tier neon -> helium -> advanced) instead of burning the $10 budget. Strict
   // model selection bypasses the guard on purpose.
   const geminiBudget = cfg.budgets?.gemini ? computeMonthlyBudgetStatus(cfg, { family: 'gemini' }) : null;
   let budgetSkippedNote = null;
@@ -530,7 +579,7 @@ async function delegate(args) {
   // One shadow snapshot before any ACP edit route can touch the working tree.
   let snapshotRef = null;
   if (allowEdits && args.pre_snapshot !== false && routes.some((r) => r.type === 'acp')) {
-    snapshotRef = createPreEditSnapshot(cwd, slugify(args.task_description));
+    snapshotRef = await createPreEditSnapshot(cwd, slugify(args.task_description));
     if (snapshotRef) appendProgressSafe(progressPath, `- [${stamp()}] SNAPSHOT ${snapshotRef} (pre-edit, 0 tokenów)`, secrets);
   }
 
@@ -769,8 +818,8 @@ async function delegate(args) {
         last.reasonType = rType;
         last.limitKind = r.limitKind || null;
         const restLastOutput = r.partialText ? String(r.partialText).slice(-HANDOFF_TAIL_CHARS) : '';
-        const restGStatus = gitStatusShort(cwd);
-        recordFailure(route, rType, r.reason, { limitKind: r.limitKind, lastOutput: r.partialText || '', gitStatus: restGStatus });
+        const restGStatus = '';
+        recordFailure(route, rType, r.reason, { limitKind: r.limitKind, lastOutput: r.partialText || '', gitStatus: '' });
         emitActiveNote(taskId, `handoff: ${route.label || route.id} → ${rType}${r.limitKind ? '/' + r.limitKind : ''}`);
         appendProgressSafe(progressPath, `- [${stamp()}] FAILED ${route.id} (${rType}${r.limitKind ? '/' + r.limitKind : ''}: ${r.reason})`, secrets);
         appendProgressSafe(
@@ -1011,16 +1060,20 @@ function header(route, attempts, r = {}, progressPath = null, snapshotRef = null
 // Secret-free snapshot (only env var NAMES + booleans).
 async function buildRouterState() {
   const cfg = loadConfig(CONFIG_PATH);
+  const healthChecks = await Promise.all(
+    cfg.cascade.map((r) => (r.localHealthCheck ? probeTcpPort(r.baseUrl, 800) : Promise.resolve(null))),
+  );
   const routes = [];
   let rank = 1;
-  for (const r of cfg.cascade) {
+  for (let i = 0; i < cfg.cascade.length; i++) {
+    const r = cfg.cascade[i];
     routes.push({
       rank: rank++, id: r.id, enabled: r.enabled !== false, type: r.type, engine: r.engine || (r.type === 'acp' ? 'commandcode' : 'rest'),
       label: r.label || r.id, model: r.model,
       baseUrl: r.baseUrl || null, apiKeyEnv: r.apiKeyEnv || null,
       keySet: r.type === 'openai_chat' ? Boolean(process.env[r.apiKeyEnv]) : null,
       localHealthCheck: Boolean(r.localHealthCheck),
-      localOnline: r.localHealthCheck ? await probeTcpPort(r.baseUrl, 800) : null,
+      localOnline: r.localHealthCheck ? healthChecks[i] : null,
       aliases: r.aliases || [], tags: r.tags || [], timeoutMs: r.timeoutMs || 60000,
       defaultEffort: r.defaultEffort || null,
       defaultContextWindow: r.defaultContextWindow || null,
@@ -1062,7 +1115,7 @@ async function buildRouterState() {
     tiers,
     cooldowns: getAllCooldowns(),
     usageToday: usageToday.totals,
-    budgets: { gemini: computeMonthlyBudgetStatus(cfg, { family: 'gemini' }) },
+    budgets: computeAllMonthlyCosts(cfg),
   };
 }
 
@@ -1248,6 +1301,34 @@ async function appAction(args) {
       if (testResult.ok) clearRouteCooldown(r.id);
       return done(`Test ${r.id}: ${testResult.ok ? 'OK' : 'BŁĄD'} (${testResult.latencyMs} ms)`, { testResult });
     }
+    case 'test_active': {
+      const cfg = loadConfig(CONFIG_PATH);
+      const active = cfg.cascade.filter((r) => r.enabled !== false);
+      const testOne = async (r) => {
+        const t0 = Date.now();
+        let res;
+        if (r.type === 'openai_chat') {
+          const q = await callRest({ route: { ...r, timeoutMs: 20000 }, task: 'Reply with exactly: OK', cwd: process.cwd(), filePaths: [], maxFileChars: cfg.rest?.maxFileChars || 400000 });
+          res = { ok: q.ok, detail: q.ok ? String(q.text).slice(0, 80) : q.reason };
+        } else {
+          res = await probeAcpHandshake(resolveAcpEngine(cfg, r.engine || 'commandcode'), 15000, r);
+        }
+        const testResult = { id: r.id, ok: Boolean(res.ok), latencyMs: Date.now() - t0, detail: res.detail || '' };
+        if (testResult.ok) clearRouteCooldown(r.id);
+        return testResult;
+      };
+      const testResults = {};
+      let idx = 0;
+      const workers = Array.from({ length: Math.min(4, active.length) }, async () => {
+        while (idx < active.length) {
+          const r = active[idx++];
+          const tr = await testOne(r);
+          testResults[r.id] = tr;
+        }
+      });
+      await Promise.all(workers);
+      return done('Przetestowano aktywne trasy.', { testResults });
+    }
     case 'update_route': {
       const cfg = loadConfig(CONFIG_PATH);
       const r = cfg.cascade.find((x) => x.id === args.id);
@@ -1324,14 +1405,14 @@ async function handle(msg) {
   try {
     switch (method) {
       case 'initialize':
-        return reply({ protocolVersion: params.protocolVersion || '2025-03-26', capabilities: { tools: {}, resources: {} }, serverInfo: { name: 'smart-hybrid-router', version: '1.1.0' } });
+        return reply({ protocolVersion: params.protocolVersion || '2025-03-26', capabilities: { tools: {}, resources: {} }, serverInfo: { name: 'agyro', version: '2.3.0' } });
       case 'notifications/initialized':
       case 'notifications/cancelled':
         return;
       case 'ping':
         return reply({});
       case 'resources/list':
-        return reply({ resources: [{ uri: APP_URI, name: 'Smart Hybrid Router UI', description: 'Panel GUI do podglądu, testowania i zarządzania modelami Smart Hybrid Router.', mimeType: APP_MIME, _meta: { ui: { prefersBorder: false } } }] });
+        return reply({ resources: [{ uri: APP_URI, name: 'agyro UI', description: 'Panel GUI do podglądu, testowania i zarządzania modelami Smart Hybrid Router.', mimeType: APP_MIME, _meta: { ui: { prefersBorder: false } } }] });
       case 'resources/templates/list':
         return reply({ resourceTemplates: [] });
       case 'resources/read': {
@@ -1407,23 +1488,31 @@ async function handle(msg) {
 
 function write(obj) { process.stdout.write(JSON.stringify(obj) + '\n'); }
 
-let buf = '';
-process.stdin.setEncoding('utf8');
-process.stdin.on('data', (d) => {
-  buf += d;
-  let i;
-  while ((i = buf.indexOf('\n')) >= 0) {
-    const line = buf.slice(0, i).trim();
-    buf = buf.slice(i + 1);
-    if (!line) continue;
-    let msg;
-    try { msg = JSON.parse(line); } catch { log('bad JSON on stdin'); continue; }
-    handle(msg);
-  }
-});
-const bye = () => { shutdownAllSessions(); process.exit(0); };
-process.stdin.on('end', bye);
-process.stdin.on('close', bye);
-process.on('SIGINT', bye);
-process.on('SIGTERM', bye);
-log(`ready (config: ${CONFIG_PATH})`);
+const IS_MAIN = (() => {
+  try {
+    return Boolean(process.argv[1]) && path.resolve(process.argv[1]).toLowerCase() === fileURLToPath(import.meta.url).toLowerCase();
+  } catch { return false; }
+})();
+
+if (IS_MAIN) {
+  let buf = '';
+  process.stdin.setEncoding('utf8');
+  process.stdin.on('data', (d) => {
+    buf += d;
+    let i;
+    while ((i = buf.indexOf('\n')) >= 0) {
+      const line = buf.slice(0, i).trim();
+      buf = buf.slice(i + 1);
+      if (!line) continue;
+      let msg;
+      try { msg = JSON.parse(line); } catch { log('bad JSON on stdin'); continue; }
+      handle(msg);
+    }
+  });
+  const bye = () => { shutdownAllSessions(); process.exit(0); };
+  process.stdin.on('end', bye);
+  process.stdin.on('close', bye);
+  process.on('SIGINT', bye);
+  process.on('SIGTERM', bye);
+  log(`ready (config: ${CONFIG_PATH})`);
+}

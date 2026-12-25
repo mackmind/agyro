@@ -1,0 +1,1148 @@
+{
+  "_readme": "Hot-reloaded on every tool call. Edit freely: set enabled=false, reorder cascade, add routes. Keys are referenced ONLY by env var name (apiKeyEnv). Never paste raw keys here.",
+  "acp": {
+    "nodePath": "${NODE}",
+    "cliScript": "path/to/command-code/dist/index.mjs",
+    "extraArgs": [
+      "--no-auto-update",
+      "--skip-onboarding"
+    ],
+    "defaultPermissionMode": "accept-edits",
+    "readOnlyPermissionMode": "plan",
+    "permissionPolicy": "turbo",
+    "timeoutMs": 900000,
+    "sessionTtlMs": 900000,
+    "stripEnvPrefixes": [
+      "GOOGLE_",
+      "GEMINI_",
+      "ANTIGRAVITY_",
+      "CLOUDSDK_"
+    ],
+    "stripEnvExact": [
+      "GOOGLE_API_KEY",
+      "GEMINI_API_KEY",
+      "GOOGLE_APPLICATION_CREDENTIALS",
+      "ANTIGRAVITY_CSRF_TOKEN"
+    ],
+    "defaultCaBundle": "",
+    "blockedWritePaths": []
+  },
+  "acpEngines": {
+    "commandcode": {
+      "nodePath": "${NODE}",
+      "cliScript": "path/to/command-code/dist/index.mjs",
+      "args": [
+        "acp",
+        "--no-auto-update",
+        "--skip-onboarding"
+      ],
+      "defaultPermissionMode": "accept-edits",
+      "readOnlyPermissionMode": "plan",
+      "effortConfigId": "effort",
+      "effortFallbackOrder": [
+        "max",
+        "xhigh",
+        "high"
+      ]
+    },
+    "perch": {
+      "nodePath": "${NODE}",
+      "cliScript": "path/to/perch-acp-shim/perch-acp-shim.mjs",
+      "args": [],
+      "extraEnv": {
+        "PERCH_BIN": "path/to/perch.cmd"
+      },
+      "defaultPermissionMode": "take_the_wheel",
+      "readOnlyPermissionMode": "plan",
+      "effortConfigId": "thought_level",
+      "effortFallbackOrder": [
+        "ultra",
+        "max",
+        "xhigh",
+        "high"
+      ],
+      "contextWindowConfigId": "context_window",
+      "defaultContextWindow": "1m",
+      "stallTimeoutMs": 150000
+    },
+    "freebuff": {
+      "nodePath": "${NODE}",
+      "cliScript": "${HERE}/freebuff-acp-shim.mjs",
+      "args": [],
+      "extraEnv": {
+        "FREEBUFF_MCP_CLI": "path/to/freebuff-mcp/dist/src/cli.js",
+        "FREEBUFF_MCP_CLI_MODE": "pty",
+        "FREEBUFF_ISOLATED_HOME": "path/to/freebuff-home"
+      },
+      "timeoutMs": 900000
+    },
+    "vibe": {
+      "nodePath": "${NODE}",
+      "cliScript": "${HERE}/vibe-acp-shim.mjs",
+      "args": [],
+      "extraEnv": {
+        "VIBE_ACP_BIN": "path/to/vibe-acp.exe",
+        "VIBE_EXPERIMENTAL_ENABLE_MODEL_CATALOG": "true"
+      },
+      "defaultPermissionMode": "accept-edits",
+      "readOnlyPermissionMode": "ask",
+      "effortConfigId": "thinking",
+      "effortFallbackOrder": [
+        "max",
+        "high",
+        "medium",
+        "low"
+      ],
+      "timeoutMs": 900000
+    },
+    "opencode": {
+      "nodePath": "${NODE}",
+      "cliScript": "${HERE}/opencode-acp-shim.mjs",
+      "args": [
+        "acp"
+      ],
+      "extraEnv": {
+        "OPENCODE_ACP_BIN": "path/to/opencode-cli.exe"
+      },
+      "defaultPermissionMode": "accept-edits",
+      "readOnlyPermissionMode": "plan",
+      "timeoutMs": 900000
+    },
+    "dirac": {
+      "nodePath": "${NODE}",
+      "cliScript": "${HERE}/dirac-acp-shim.mjs",
+      "args": [],
+      "supportsMcp": false,
+      "passEnvMap": {
+        "DIRAC_API_KEY": "GEMINI_API_KEY"
+      },
+      "routeModelEnv": "DIRAC_MODEL",
+      "defaultModel": "gemini-4-helium",
+      "extraEnv": {
+        "DIRAC_PROVIDER": "gemini",
+        "DIRAC_CLI_SCRIPT": "path/to/dirac-cli/dist/cli.mjs",
+        "DIRAC_DIR": "path/to/.dirac-router",
+        "DIRAC_NO_AUTO_UPDATE": "1",
+        "DIRAC_NO_EMOJI": "1"
+      },
+      "defaultPermissionMode": "act",
+      "readOnlyPermissionMode": "plan",
+      "effortConfigId": "reasoning_effort",
+      "effortFallbackOrder": [
+        "xhigh",
+        "high",
+        "medium",
+        "low"
+      ],
+      "timeoutMs": 900000,
+      "stallTimeoutMs": 120000
+    }
+  },
+  "rest": {
+    "maxFileChars": 400000
+  },
+  "cascade": [
+    {
+      "id": "vibe-deepseek-v4.1-flash",
+      "enabled": false,
+      "type": "acp",
+      "engine": "vibe",
+      "label": "Mistral Vibe ACP: DeepSeek V4.1 Flash",
+      "model": "deepseek-v4-1-flash-1017",
+      "aliases": [
+        "vibe-deepseek",
+        "vibe-ds41",
+        "mistral-vibe-deepseek",
+        "vibe deepseek v4.1 flash"
+      ],
+      "tags": [
+        "acp",
+        "vibe",
+        "deepseek",
+        "cheap",
+        "fast",
+        "vision"
+      ],
+      "timeoutMs": 900000
+    },
+    {
+      "id": "rest-longcat-2.5",
+      "enabled": false,
+      "type": "openai_chat",
+      "label": "LongCat 2.5 Preview",
+      "baseUrl": "https://api.longcat.chat/openai/v1",
+      "apiKeyEnv": "LONGCAT_API_KEY",
+      "model": "LongCat-2.5-Preview",
+      "aliases": [
+        "longcat-rest",
+        "longcat-2.5-rest"
+      ],
+      "tags": [
+        "rest",
+        "cheap"
+      ],
+      "timeoutMs": 60000
+    },
+    {
+      "id": "acp-freebuff",
+      "enabled": true,
+      "type": "acp",
+      "engine": "freebuff",
+      "label": "Freebuff ACP: DeepSeek V4.1 Flash (high)",
+      "model": "deepseek-v4.1-flash-high",
+      "aliases": [
+        "freebuff",
+        "freebuff-cli",
+        "acp-freebuff",
+        "freebuff-deepseek",
+        "freebuff-balanced"
+      ],
+      "tags": [
+        "acp",
+        "freebuff",
+        "deepseek",
+        "free",
+        "cheap"
+      ],
+      "timeoutMs": 900000
+    },
+    {
+      "id": "acp-deepseek-v4.1-flash",
+      "enabled": true,
+      "type": "acp",
+      "label": "Command Code ACP: DeepSeek V4.1 Flash (Direct BYOK)",
+      "model": "deepseek-direct/deepseek-flash",
+      "aliases": [
+        "deepseek v4.1 flash",
+        "deepseek-v4.1-flash",
+        "deepseek4.1",
+        "ds41",
+        "deepseek-flash"
+      ],
+      "tags": [
+        "acp",
+        "cheap",
+        "fast",
+        "default"
+      ],
+      "timeoutMs": 900000
+    },
+    {
+      "id": "perch-deepseek-v4.1-flash",
+      "enabled": true,
+      "type": "acp",
+      "engine": "perch",
+      "label": "Perch ACP: DeepSeek V4.1 Flash",
+      "model": "deepseek-v4.1-flash-1017",
+      "aliases": [
+        "perch-deepseek",
+        "perch deepseek v4.1 flash",
+        "perch-ds41"
+      ],
+      "tags": [
+        "acp",
+        "perch",
+        "cheap",
+        "fast"
+      ],
+      "timeoutMs": 900000
+    },
+    {
+      "id": "perch-roost-pro",
+      "enabled": true,
+      "type": "acp",
+      "engine": "perch",
+      "label": "Perch ACP: Roost Pro (1M)",
+      "model": "pro",
+      "aliases": [
+        "roost pro",
+        "roost-pro",
+        "perch-roost-pro"
+      ],
+      "tags": [
+        "acp",
+        "perch",
+        "roost",
+        "pro"
+      ],
+      "timeoutMs": 900000
+    },
+    {
+      "id": "perch-roost",
+      "enabled": false,
+      "type": "acp",
+      "engine": "perch",
+      "label": "Perch ACP: Roost Standard (1M)",
+      "model": "standard",
+      "aliases": [
+        "roost",
+        "perch-roost",
+        "roost-standard",
+        "perch"
+      ],
+      "tags": [
+        "acp",
+        "perch",
+        "roost"
+      ],
+      "timeoutMs": 900000
+    },
+    {
+      "id": "acp-longcat-2.5",
+      "enabled": false,
+      "type": "acp",
+      "label": "Command Code ACP: LongCat 2.5",
+      "model": "longcat/longcat-2.5-preview",
+      "aliases": [
+        "longcat-2.5",
+        "longcat 2.5",
+        "longcat-2.5-preview",
+        "longcat"
+      ],
+      "tags": [
+        "acp",
+        "cheap"
+      ],
+      "timeoutMs": 900000
+    },
+    {
+      "id": "freellmapi-fusion",
+      "enabled": false,
+      "type": "openai_chat",
+      "label": "FreeLLMAPI fusion",
+      "baseUrl": "http://127.0.0.1:31415/v1",
+      "apiKeyEnv": "FREELLMAPI_API_KEY",
+      "model": "fusion",
+      "localHealthCheck": true,
+      "aliases": [
+        "freellmapi fusion",
+        "freellmapi-fusion",
+        "fusion",
+        "freellm-fusion"
+      ],
+      "tags": [
+        "rest",
+        "freellmapi",
+        "free"
+      ],
+      "timeoutMs": 90000
+    },
+    {
+      "id": "freellmapi-auto",
+      "enabled": false,
+      "type": "openai_chat",
+      "label": "FreeLLMAPI auto",
+      "baseUrl": "http://127.0.0.1:31415/v1",
+      "apiKeyEnv": "FREELLMAPI_API_KEY",
+      "model": "auto",
+      "localHealthCheck": true,
+      "aliases": [
+        "freellmapi auto",
+        "freellmapi-auto",
+        "auto",
+        "freellm-auto"
+      ],
+      "tags": [
+        "rest",
+        "freellmapi",
+        "free"
+      ],
+      "timeoutMs": 60000
+    },
+    {
+      "id": "rest-siliconflow-deepseek-v4.1-flash",
+      "enabled": false,
+      "type": "openai_chat",
+      "label": "SiliconFlow DeepSeek V4.1 Flash",
+      "baseUrl": "https://api.siliconflow.com/v1",
+      "apiKeyEnv": "SILICONFLOW_API_KEY",
+      "model": "deepseek-ai/DeepSeek-V4.1-Flash",
+      "aliases": [
+        "siliconflow-ds41",
+        "siliconflow-deepseek"
+      ],
+      "tags": [
+        "rest",
+        "cheap"
+      ],
+      "timeoutMs": 60000
+    },
+    {
+      "id": "acp-openrouter-free",
+      "enabled": true,
+      "type": "acp",
+      "label": "Command Code ACP: OpenRouter Free",
+      "model": "openrouter-byok/openrouter/free",
+      "aliases": [
+        "acp-free",
+        "openrouter-free-acp"
+      ],
+      "tags": [
+        "acp",
+        "free"
+      ],
+      "timeoutMs": 900000
+    },
+    {
+      "id": "rest-openrouter-free",
+      "enabled": true,
+      "type": "openai_chat",
+      "label": "OpenRouter free router",
+      "baseUrl": "https://openrouter.ai/api/v1",
+      "apiKeyEnv": "OPENROUTER_API_KEY",
+      "model": "openrouter/free",
+      "aliases": [
+        "openrouter-free",
+        "openrouter/free",
+        "free"
+      ],
+      "tags": [
+        "rest",
+        "free"
+      ],
+      "timeoutMs": 60000
+    },
+    {
+      "id": "rest-deepseek-v4.1-flash",
+      "enabled": true,
+      "type": "openai_chat",
+      "label": "DeepSeek direct (V4.1 Flash)",
+      "baseUrl": "https://api.deepseek.com/v1",
+      "apiKeyEnv": "DEEPSEEK_API_KEY",
+      "model": "deepseek-flash",
+      "aliases": [
+        "deepseek-direct",
+        "deepseek-v4.1-flash-rest"
+      ],
+      "tags": [
+        "rest",
+        "cheap",
+        "fast"
+      ],
+      "timeoutMs": 60000
+    },
+    {
+      "id": "vibe-glm-5.3",
+      "enabled": false,
+      "type": "acp",
+      "engine": "vibe",
+      "label": "Mistral Vibe ACP: GLM 5.3 (1M)",
+      "model": "zai-glm-5-3",
+      "aliases": [
+        "vibe-glm",
+        "glm-5.3",
+        "glm 5.3",
+        "zai-glm-5-3"
+      ],
+      "tags": [
+        "acp",
+        "vibe",
+        "glm",
+        "heavy",
+        "advanced"
+      ],
+      "timeoutMs": 900000
+    },
+    {
+      "id": "vibe-glm-5.3-flash",
+      "enabled": false,
+      "type": "acp",
+      "engine": "vibe",
+      "label": "Mistral Vibe ACP: GLM 5.3 Flash (1M, Vision)",
+      "model": "zai-glm-5-3-flash",
+      "aliases": [
+        "glm-5.3-flash",
+        "glm 5.3 flash",
+        "zai-glm-5-3-flash"
+      ],
+      "tags": [
+        "acp",
+        "vibe",
+        "glm",
+        "fast",
+        "vision",
+        "coder",
+        "reviewer"
+      ],
+      "timeoutMs": 900000
+    },
+    {
+      "id": "vibe-mistral-large-4",
+      "enabled": false,
+      "type": "acp",
+      "engine": "vibe",
+      "label": "Mistral Vibe ACP: Mistral Large 4 (1M, Vision)",
+      "model": "mistral-large-4-0",
+      "aliases": [
+        "mistral-large-4",
+        "mistral large 4",
+        "vibe-large-4"
+      ],
+      "tags": [
+        "acp",
+        "vibe",
+        "mistral",
+        "heavy",
+        "vision",
+        "advanced"
+      ],
+      "timeoutMs": 900000
+    },
+    {
+      "id": "vibe-mistral-medium-3.5",
+      "enabled": false,
+      "type": "acp",
+      "engine": "vibe",
+      "label": "Mistral Vibe ACP: Mistral Medium 3.5",
+      "model": "mistral-medium-latest",
+      "aliases": [
+        "mistral-medium-3.5",
+        "mistral-medium",
+        "vibe-medium"
+      ],
+      "tags": [
+        "acp",
+        "vibe",
+        "mistral",
+        "fast",
+        "vision"
+      ],
+      "timeoutMs": 900000
+    },
+    {
+      "id": "opencode-nemotron-3.5-super-vl-free",
+      "enabled": true,
+      "type": "acp",
+      "engine": "opencode",
+      "label": "OpenCode ACP: Nemotron 3.5 Super VL Free (1M, Vision)",
+      "model": "opencode/nemotron-3.5-super-vl-free",
+      "aliases": [
+        "nemotron-super-vl",
+        "nemotron-3.5-super-vl",
+        "opencode-nemotron-vl"
+      ],
+      "tags": [
+        "acp",
+        "opencode",
+        "nvidia",
+        "free",
+        "vision",
+        "multimodal",
+        "advanced"
+      ],
+      "timeoutMs": 900000
+    },
+    {
+      "id": "opencode-hy4-flash-free",
+      "enabled": true,
+      "type": "acp",
+      "engine": "opencode",
+      "label": "OpenCode ACP: HY4 Flash Free (1M, Vision, ZDR)",
+      "model": "opencode/hy4-flash-free",
+      "aliases": [
+        "hy4-flash",
+        "hy4-flash-free",
+        "opencode-hy4"
+      ],
+      "tags": [
+        "acp",
+        "opencode",
+        "hy4",
+        "free",
+        "vision",
+        "zdr",
+        "multimodal",
+        "routine"
+      ],
+      "timeoutMs": 900000
+    },
+    {
+      "id": "zen-rest-nemotron-3.5-lightning-free",
+      "enabled": false,
+      "type": "openai_chat",
+      "label": "OpenCode Zen REST: Nemotron 3.5 Lightning Free",
+      "baseUrl": "https://opencode.ai/zen/v1",
+      "apiKeyEnv": "OPENCODE_API_KEY",
+      "model": "nemotron-3.5-lightning-free",
+      "aliases": [
+        "zen-lightning"
+      ],
+      "tags": [
+        "rest",
+        "opencode",
+        "zen",
+        "nvidia",
+        "free",
+        "fast",
+        "routine"
+      ],
+      "timeoutMs": 45000
+    },
+    {
+      "id": "dirac-gemini-4-helium",
+      "enabled": true,
+      "type": "acp",
+      "engine": "dirac",
+      "family": "gemini",
+      "label": "Dirac ACP: Gemini 4 Helium (Tier 1)",
+      "model": "gemini-4-helium",
+      "aliases": [
+        "dirac-helium",
+        "gemini-helium",
+        "dirac-gemini"
+      ],
+      "tags": [
+        "acp",
+        "dirac",
+        "gemini",
+        "ast",
+        "tier1",
+        "coder"
+      ],
+      "timeoutMs": 900000,
+      "defaultEffort": "medium"
+    },
+    {
+      "id": "dirac-gemini-4-neon",
+      "enabled": true,
+      "type": "acp",
+      "engine": "dirac",
+      "family": "gemini",
+      "label": "Dirac ACP: Gemini 4 Neon (Tier 1)",
+      "model": "gemini-4-neon",
+      "aliases": [
+        "dirac-neon",
+        "gemini-neon"
+      ],
+      "tags": [
+        "acp",
+        "dirac",
+        "gemini",
+        "ast",
+        "tier1",
+        "advanced"
+      ],
+      "timeoutMs": 900000
+    },
+    {
+      "id": "dirac-gemini-4-argon",
+      "enabled": false,
+      "type": "acp",
+      "engine": "dirac",
+      "family": "gemini",
+      "label": "Dirac ACP: Gemini 4 Argon (Tier 1)",
+      "model": "gemini-4-argon",
+      "aliases": [
+        "dirac-argon",
+        "gemini-argon"
+      ],
+      "tags": [
+        "acp",
+        "dirac",
+        "gemini",
+        "ast",
+        "tier1",
+        "advanced"
+      ],
+      "timeoutMs": 900000,
+      "defaultEffort": "medium"
+    },
+    {
+      "id": "dirac-gemini-4-carbon",
+      "enabled": false,
+      "type": "acp",
+      "engine": "dirac",
+      "family": "gemini",
+      "label": "Dirac ACP: Gemini 4 Carbon (Tier 1)",
+      "model": "gemini-4-carbon",
+      "aliases": [
+        "dirac-carbon",
+        "gemini-carbon"
+      ],
+      "tags": [
+        "acp",
+        "dirac",
+        "gemini",
+        "ast",
+        "tier1",
+        "expensive"
+      ],
+      "timeoutMs": 900000
+    },
+    {
+      "id": "rest-muse-spark-1.3",
+      "enabled": true,
+      "type": "openai_chat",
+      "family": "meta",
+      "label": "Meta AI Muse Spark 1.3 (1M)",
+      "baseUrl": "https://api.meta.ai/v1",
+      "apiKeyEnv": "META_API_KEY",
+      "model": "muse-spark-1.3",
+      "aliases": [
+        "meta-muse",
+        "muse-rest",
+        "muse-spark-1.3",
+        "muse-spark-1.3-rest"
+      ],
+      "tags": [
+        "rest",
+        "cheap",
+        "1m"
+      ],
+      "timeoutMs": 60000,
+      "defaultEffort": "high",
+      "supportedEfforts": [
+        "minimal",
+        "low",
+        "medium",
+        "high",
+        "max"
+      ]
+    },
+    {
+      "id": "acp-muse-spark-1.3",
+      "enabled": true,
+      "type": "acp",
+      "family": "meta",
+      "label": "Command Code ACP: Muse Spark 1.3 (1M)",
+      "model": "meta-ai/muse-spark-1.3",
+      "aliases": [
+        "muse-spark-1.3",
+        "muse spark 1.3",
+        "muse-1.3",
+        "muse",
+        "muse-spark"
+      ],
+      "tags": [
+        "acp",
+        "cheap",
+        "1m"
+      ],
+      "timeoutMs": 900000
+    },
+    {
+      "id": "acp-muse-ember-1.1",
+      "enabled": true,
+      "type": "acp",
+      "family": "meta",
+      "label": "Command Code ACP: Muse Ember 1.1 (1M)",
+      "model": "meta-ai/muse-ember-1.1",
+      "aliases": [
+        "muse-ember-1.1",
+        "muse ember 1.1",
+        "muse-ember",
+        "acp-muse-ember"
+      ],
+      "tags": [
+        "acp",
+        "cheap",
+        "fast",
+        "1m",
+        "coder"
+      ],
+      "timeoutMs": 900000
+    },
+    {
+      "id": "rest-muse-ember-1.1",
+      "enabled": true,
+      "type": "openai_chat",
+      "family": "meta",
+      "label": "Meta AI Muse Ember 1.1 (1M)",
+      "baseUrl": "https://api.meta.ai/v1",
+      "apiKeyEnv": "META_API_KEY",
+      "model": "muse-ember-1.1",
+      "aliases": [
+        "meta-ember",
+        "muse-ember-rest",
+        "muse-ember-1.1-rest"
+      ],
+      "tags": [
+        "rest",
+        "cheap",
+        "fast",
+        "1m",
+        "coder"
+      ],
+      "timeoutMs": 60000,
+      "defaultEffort": "high",
+      "supportedEfforts": [
+        "minimal",
+        "low",
+        "medium",
+        "high",
+        "max"
+      ]
+    },
+    {
+      "id": "opencode-deepseek-v4.1-flash-free",
+      "enabled": true,
+      "type": "acp",
+      "engine": "opencode",
+      "family": "deepseek",
+      "label": "OpenCode ACP: DeepSeek V4.1 Flash Free",
+      "model": "opencode/deepseek-v4.1-flash-free",
+      "aliases": [
+        "opencode-deepseek",
+        "opencode-ds41",
+        "deepseek-free"
+      ],
+      "tags": [
+        "acp",
+        "opencode",
+        "deepseek",
+        "free",
+        "fast",
+        "coder"
+      ],
+      "timeoutMs": 900000
+    },
+    {
+      "id": "opencode-muse-ember-1.1-free",
+      "enabled": true,
+      "type": "acp",
+      "engine": "opencode",
+      "family": "meta",
+      "label": "OpenCode ACP: Muse Ember 1.1 Free (1M)",
+      "model": "opencode/muse-ember-1.1-free",
+      "aliases": [
+        "opencode-ember",
+        "opencode-muse-ember",
+        "muse-ember-free"
+      ],
+      "tags": [
+        "acp",
+        "opencode",
+        "meta",
+        "free",
+        "fast",
+        "1m",
+        "coder",
+        "routine"
+      ],
+      "timeoutMs": 900000
+    },
+    {
+      "id": "opencode-mimo-v2.6-flash-free",
+      "enabled": true,
+      "type": "acp",
+      "engine": "opencode",
+      "family": "mimo",
+      "label": "OpenCode ACP: MiMo V2.6 Flash Free",
+      "model": "opencode/mimo-v2.6-flash-free",
+      "aliases": [
+        "opencode-mimo",
+        "mimo-v2.6-flash",
+        "mimo-free"
+      ],
+      "tags": [
+        "acp",
+        "opencode",
+        "mimo",
+        "free",
+        "fast",
+        "coder",
+        "routine"
+      ],
+      "timeoutMs": 900000
+    },
+    {
+      "id": "opencode-flint-v1.1-free",
+      "enabled": true,
+      "type": "acp",
+      "engine": "opencode",
+      "family": "flint",
+      "label": "OpenCode ACP: Flint v1.1 Free",
+      "model": "opencode/flint-v1.1-free",
+      "aliases": [
+        "opencode-flint",
+        "flint-v1.1",
+        "flint-free"
+      ],
+      "tags": [
+        "acp",
+        "opencode",
+        "flint",
+        "free",
+        "fast",
+        "routine",
+        "coder"
+      ],
+      "timeoutMs": 900000
+    },
+    {
+      "id": "opencode-iceman-free",
+      "enabled": true,
+      "type": "acp",
+      "engine": "opencode",
+      "family": "iceman",
+      "label": "OpenCode ACP: Iceman Free (Stealth)",
+      "model": "opencode/iceman-free",
+      "aliases": [
+        "opencode-iceman",
+        "iceman"
+      ],
+      "tags": [
+        "acp",
+        "opencode",
+        "free",
+        "stealth",
+        "logs_data",
+        "coder",
+        "advanced"
+      ],
+      "timeoutMs": 900000
+    },
+    {
+      "id": "rest-openrouter-nemotron-3.5-super-vl-free",
+      "enabled": true,
+      "type": "openai_chat",
+      "family": "nvidia",
+      "label": "OpenRouter Nemotron 3.5 Super VL (1M, Vision, Free)",
+      "baseUrl": "https://openrouter.ai/api/v1",
+      "apiKeyEnv": "OPENROUTER_API_KEY",
+      "model": "nvidia/nemotron-3.5-super-vl:free",
+      "aliases": [
+        "or-nemotron-vl",
+        "nemotron-3.5-super-vl-rest"
+      ],
+      "tags": [
+        "rest",
+        "openrouter",
+        "nvidia",
+        "free",
+        "vision",
+        "1m",
+        "reviewer",
+        "multimodal"
+      ],
+      "timeoutMs": 60000
+    },
+    {
+      "id": "rest-openrouter-nemotron-3.5-lightning-free",
+      "enabled": true,
+      "type": "openai_chat",
+      "family": "nvidia",
+      "label": "OpenRouter Nemotron 3.5 Lightning (1M, Free)",
+      "baseUrl": "https://openrouter.ai/api/v1",
+      "apiKeyEnv": "OPENROUTER_API_KEY",
+      "model": "nvidia/nemotron-3.5-lightning:free",
+      "aliases": [
+        "or-nemotron-lightning",
+        "nemotron-3.5-lightning-rest"
+      ],
+      "tags": [
+        "rest",
+        "openrouter",
+        "nvidia",
+        "free",
+        "fast",
+        "1m",
+        "routine"
+      ],
+      "timeoutMs": 60000
+    },
+    {
+      "id": "rest-openrouter-nemotron-nano-omni-free",
+      "enabled": true,
+      "type": "openai_chat",
+      "family": "nvidia",
+      "label": "OpenRouter Nemotron 3 Nano Omni (Free)",
+      "baseUrl": "https://openrouter.ai/api/v1",
+      "apiKeyEnv": "OPENROUTER_API_KEY",
+      "model": "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free",
+      "aliases": [
+        "or-nemotron-nano",
+        "nemotron-nano-omni"
+      ],
+      "tags": [
+        "rest",
+        "openrouter",
+        "nvidia",
+        "free",
+        "fast",
+        "routine"
+      ],
+      "timeoutMs": 60000
+    }
+  ],
+  "tiers": {
+    "neon": {
+      "label": "Gemini Neon (Dirac AST · Tier 1)",
+      "description": "Delegacja kodu bez MCP na Gemini 4 Neon (własny klucz Gemini API Tier 1 przez dirac-cli, AST/SQLite + hash-edits, budżet ~$10/mies.)",
+      "fallbackTier": "helium",
+      "routes": [
+        "dirac-gemini-4-neon"
+      ],
+      "permissionPolicy": "turbo"
+    },
+    "helium": {
+      "label": "Gemini Helium (Dirac AST · Tier 1)",
+      "description": "Delegacja kodu bez MCP na Gemini 4 Helium (własny klucz Gemini API Tier 1 przez dirac-cli, AST/SQLite + hash-edits, budżet ~$10/mies.)",
+      "fallbackTier": "advanced",
+      "routes": [
+        "dirac-gemini-4-helium"
+      ]
+    },
+    "advanced": {
+      "label": "Advanced (Złożony kod)",
+      "description": "Złożony kod wieloplikowy, trudne bugi, duży kontekst 1M-4M",
+      "fallbackTier": "reviewer",
+      "routes": [
+        "rest-muse-spark-1.3",
+        "acp-muse-spark-1.3",
+        "perch-roost-pro",
+        "opencode-nemotron-3.5-super-vl-free",
+        "opencode-iceman-free",
+        "vibe-glm-5.3",
+        "rest-longcat-2.5",
+        "vibe-mistral-large-4",
+        "acp-longcat-2.5"
+      ]
+    },
+    "reviewer": {
+      "label": "Reviewer (Bugbot W2)",
+      "description": "Cross-model diff review z automatycznym wykluczeniem rodziny autora",
+      "fallbackTier": "coder",
+      "routes": [
+        "rest-muse-spark-1.3",
+        "rest-openrouter-nemotron-3.5-super-vl-free",
+        "rest-deepseek-v4.1-flash",
+        "opencode-nemotron-3.5-super-vl-free",
+        "rest-longcat-2.5",
+        "vibe-glm-5.3-flash"
+      ]
+    },
+    "coder": {
+      "label": "Coder (Wykonawcy)",
+      "description": "Codzienna implementacja, refaktoryzacja, testy, naprawa bugów",
+      "fallbackTier": "routine",
+      "routes": [
+        "acp-freebuff",
+        "opencode-deepseek-v4.1-flash-free",
+        "opencode-muse-ember-1.1-free",
+        "acp-muse-ember-1.1",
+        "acp-deepseek-v4.1-flash",
+        "opencode-mimo-v2.6-flash-free",
+        "opencode-flint-v1.1-free",
+        "perch-deepseek-v4.1-flash",
+        "opencode-iceman-free",
+        "vibe-deepseek-v4.1-flash",
+        "vibe-glm-5.3-flash",
+        "rest-muse-ember-1.1",
+        "rest-siliconflow-deepseek-v4.1-flash",
+        "rest-deepseek-v4.1-flash"
+      ]
+    },
+    "routine": {
+      "label": "Routine (Lekkie / Free)",
+      "description": "Proste zadania, boilerplate, krótkie transformacje, weryfikacja pamięci",
+      "fallbackTier": null,
+      "routes": [
+        "opencode-hy4-flash-free",
+        "opencode-mimo-v2.6-flash-free",
+        "opencode-flint-v1.1-free",
+        "opencode-muse-ember-1.1-free",
+        "rest-openrouter-nemotron-3.5-lightning-free",
+        "rest-openrouter-nemotron-nano-omni-free",
+        "rest-openrouter-free",
+        "acp-openrouter-free"
+      ]
+    },
+    "multimodal": {
+      "label": "Multimodal (Vision / UI)",
+      "description": "Screenshoty UI, diagramy, błędy wizualne (auto przy image_paths)",
+      "fallbackTier": "coder",
+      "routes": [
+        "opencode-nemotron-3.5-super-vl-free",
+        "opencode-hy4-flash-free",
+        "rest-openrouter-nemotron-3.5-super-vl-free",
+        "vibe-glm-5.3-flash",
+        "vibe-deepseek-v4.1-flash",
+        "vibe-mistral-large-4",
+        "vibe-mistral-medium-3.5"
+      ]
+    }
+  },
+  "budgets": {
+    "gemini": {
+      "monthlyLimitUsd": 10,
+      "warnAtPct": 80,
+      "softBlockAtPct": 100,
+      "plnRate": 4,
+      "pricingPer1M": {
+        "gemini-4-hydrogen": {
+          "input": 1.5,
+          "output": 7.5,
+          "cached": 0.075
+        },
+        "gemini-4-helium": {
+          "input": 1.5,
+          "output": 7.5,
+          "cached": 0.075
+        },
+        "gemini-4-neon": {
+          "input": 3,
+          "output": 15,
+          "cached": 0.15
+        },
+        "gemini-4-argon": {
+          "input": 4,
+          "output": 20,
+          "cached": 0.2
+        },
+        "gemini-4-carbon": {
+          "input": 4,
+          "output": 20,
+          "cached": 0.2
+        },
+        "_default": {
+          "input": 3,
+          "output": 15,
+          "cached": 0.15
+        }
+      }
+    },
+    "meta": {
+      "monthlyLimitUsd": 0,
+      "plnRate": 4,
+      "pricingPer1M": {
+        "muse-spark-1.3": {
+          "input": 1.25,
+          "output": 4.25,
+          "cached": 0.15
+        },
+        "muse-ember-1.1": {
+          "input": 0.07,
+          "output": 0.35,
+          "cached": 0.002
+        },
+        "_default": {
+          "input": 1.25,
+          "output": 4.25,
+          "cached": 0.15
+        }
+      }
+    },
+    "deepseek": {
+      "monthlyLimitUsd": 0,
+      "plnRate": 4,
+      "pricingPer1M": {
+        "deepseek-flash": {
+          "input": 0.14,
+          "output": 0.28,
+          "cached": 0.014
+        },
+        "deepseek-direct/deepseek-flash": {
+          "input": 0.14,
+          "output": 0.28,
+          "cached": 0.014
+        },
+        "_default": {
+          "input": 0.14,
+          "output": 0.28,
+          "cached": 0.014
+        }
+      }
+    }
+  }
+}

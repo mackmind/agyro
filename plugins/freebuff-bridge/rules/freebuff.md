@@ -9,7 +9,7 @@ A local Freebuff agent is reachable through the `freebuff` MCP tools
 (`freebuff_*`). It is an extra worker, not the default path.
 
 - Defer to the existing routing rules for which path handles a task. If those
-  rules say to delegate through `smart-hybrid-router` (`delegate_smart_task`),
+  rules say to delegate through `agyro` (`delegate_smart_task`),
   do that; use Freebuff when the user names it, when the router is unavailable,
   or when the task is mechanical and large enough to hand off (see the
   `freebuff-delegate` skill).

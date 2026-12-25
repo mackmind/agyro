@@ -8,15 +8,22 @@ import { buildSanitizedEnv, isInside, isProtectedPath, loadImages, LIMIT_PATTERN
 // Shared safety rules (fail-open: the router must keep working when the file is absent).
 let decideAcpPermission = null;
 try {
-  const agentsDir = process.env.SMART_ROUTER_AGENTS_DIR || path.join(os.homedir(), '.agents');
+  const agentsDir = process.env.AGYRO_AGENTS_DIR || process.env.SMART_ROUTER_AGENTS_DIR || path.join(os.homedir(), '.agents');
   const safetyRules = await import(pathToFileURL(path.join(agentsDir, 'tools', 'safety-rules.mjs')).href);
   if (typeof safetyRules.decideAcpPermission === 'function') decideAcpPermission = safetyRules.decideAcpPermission;
 } catch { /* safety-rules.mjs not available on this host */ }
 
 export { LIMIT_PATTERNS, LIMIT_TEXT_PATTERNS, classifyLimit, redactSecrets };
 
-const log = (...a) => process.stderr.write('[acp] ' + redactSecrets(a.join(' '), KNOWN_SECRETS) + '\n');
-const KNOWN_SECRETS = [];
+const KNOWN_SECRETS = new Set();
+const MAX_KNOWN_SECRETS = 200;
+function registerAcpSecrets(list) {
+  for (const v of list || []) {
+    if (KNOWN_SECRETS.size >= MAX_KNOWN_SECRETS) break;
+    if (typeof v === 'string' && v.length >= 8) KNOWN_SECRETS.add(v);
+  }
+}
+const log = (...a) => process.stderr.write('[acp] ' + redactSecrets(a.join(' '), [...KNOWN_SECRETS]) + '\n');
 const MARKER = '[WYMAGANA DECYZJA SUBAGENTA]';
 export const PERMISSION_POLICIES = ['turbo', 'edits_only', 'ask'];
 const SAFE_KINDS = new Set(['read', 'edit', 'write', 'create', 'patch', 'delete', 'search', 'think', 'fetch', 'execute', 'shell', 'bash', 'command', 'terminal', 'other']);
@@ -522,7 +529,7 @@ export function runAcp({
     onProgress, stallTimer: null, monitorTimer: null, lastActivityAt: Date.now(),
     secrets: [...new Set([...collectSecretValues([...(engine.stripSecrets || []), ...(acpCfg.stripSecrets || []), ...Object.values(engine.passEnvMap || {}), ...Object.values(acpCfg.passEnvMap || {})]), ...(extraSecrets || [])])],
   };
-  for (const v of s.secrets) if (!KNOWN_SECRETS.includes(v)) KNOWN_SECRETS.push(v);
+  registerAcpSecrets(s.secrets);
   allSessions.add(s);
   child.stdout.setEncoding('utf8');
   child.stdout.on('data', (d) => {
@@ -559,7 +566,7 @@ export function runAcp({
   const outcome = armOutcome(s, timeoutMs);
   (async () => {
     try {
-      await request(s, 'initialize', { protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: 'smart-hybrid-router', version: '1.0.0' } });
+      await request(s, 'initialize', { protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: 'agyro', version: '2.3.0' } });
       let ns;
       const desiredMcp = engine.supportsMcp === false ? [] : (Array.isArray(mcpServers) && mcpServers.length ? mcpServers : []);
       try {
@@ -719,10 +726,13 @@ export function probeAcpHandshake(acpCfg, timeoutMs = 15000, route = null) {
         let m; try { m = JSON.parse(line); } catch { continue; }
         if (m.method || m.id === undefined) continue;
         if (m.error) return finish({ ok: false, detail: m.error.message });
-        if (m.id === 1) wr({ jsonrpc: '2.0', id: 2, method: 'session/new', params: { cwd: process.cwd(), mcpServers: [] } });
+        if (m.id === 1) {
+          if (acpCfg.engine === 'freebuff') return finish({ ok: true, detail: 'initialize OK (freebuff lightweight probe)' });
+          wr({ jsonrpc: '2.0', id: 2, method: 'session/new', params: { cwd: process.cwd(), mcpServers: [] } });
+        }
         if (m.id === 2) finish({ ok: Boolean(m.result?.sessionId), detail: 'initialize + session/new OK' });
       }
     });
-    wr({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: 'smart-hybrid-router', version: '1.1.0' } } });
+    wr({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: 'agyro', version: '2.3.0' } } });
   });
 }

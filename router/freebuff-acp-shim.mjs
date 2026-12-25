@@ -11,9 +11,7 @@
 import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
 
-const FREEBUFF_MCP_CLI =
-  process.env.FREEBUFF_MCP_CLI ||
-  "freebuff-mcp";
+const FREEBUFF_MCP_CLI = process.env.FREEBUFF_MCP_CLI || "freebuff-mcp";
 const NODE_EXE = process.execPath;
 
 const child = spawn(NODE_EXE, [FREEBUFF_MCP_CLI, "serve"], {

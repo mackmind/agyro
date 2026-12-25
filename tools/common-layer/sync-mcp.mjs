@@ -4,8 +4,8 @@
  *
  * Reads ~/.agents/mcp.canonical.json and merges each harness profile into that
  * harness's MCP config NON-destructively: existing dedicated servers are kept,
- * only the named profile servers are added/updated. smart-hybrid-router is
- * never added. Protected read-only dirs (SAFETY_READONLY_DIRS) are never written to.
+ * only the named profile servers are added/updated. agyro / smart-hybrid-router
+ * is never added. Protected read-only dirs (SAFETY_READONLY_DIRS) are never written to.
  *
  * Modes:
  *   (default) / --dry-run   preview only, write nothing
@@ -95,7 +95,7 @@ function printUsage() {
   --apply             Write merged configs to the three harness targets.
   --verify-no-secrets Scan canonical + harness configs for literal secrets.
 
-Never writes to protected read-only dirs (SAFETY_READONLY_DIRS). smart-hybrid-router is never added.`);
+Never writes to protected read-only dirs (SAFETY_READONLY_DIRS). agyro and smart-hybrid-router are never added.`);
 }
 
 /** Refuse any write whose resolved path lives inside a protected read-only directory. */
@@ -156,7 +156,9 @@ function sync(apply) {
 
   for (const target of TARGETS) {
     const names = (profiles[target.profile] || []).filter(
-      (name) => !target.skip.includes(name) && name !== "smart-hybrid-router",
+      (name) =>
+        !target.skip.includes(name) &&
+        !["smart-hybrid-router", "agyro"].includes(String(name).toLowerCase()),
     );
     const existing = readJson(target.file);
     const base = existing && typeof existing === "object" && !Array.isArray(existing) ? existing : {};

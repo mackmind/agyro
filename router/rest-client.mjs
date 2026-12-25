@@ -1,7 +1,7 @@
 // OpenAI-compatible REST client (Node built-in fetch).
 import fs from 'node:fs';
 import path from 'node:path';
-import { probeTcpPort, loadImages, classifyLimit, redactSecrets } from './config-loader.mjs';
+import { probeTcpPort, loadImages, classifyLimit, redactSecrets, MODEL_UNAVAILABLE_PATTERNS } from './config-loader.mjs';
 
 export const DECISION_MARKER = '[WYMAGANA DECYZJA SUBAGENTA]';
 
@@ -40,29 +40,34 @@ function embedFiles(filePaths, cwd, maxFileChars) {
   return '\n\nContext files:' + parts.join('\n');
 }
 
-function mapReasoningEffort(effort) {
+function mapReasoningEffort(effort, route) {
   if (!effort || effort === 'off') return null;
+  if (Array.isArray(route?.supportedEfforts) && route.supportedEfforts.includes(effort)) return effort;
   if (effort === 'max' || effort === 'ultra' || effort === 'xhigh' || effort === 'high') return 'high';
   return effort;
 }
 
+function createSseState() {
+  return { sawEvent: false, text: '', usage: null };
+}
+
+function consumeSseLine(line, state) {
+  if (!line.startsWith('data:')) return;
+  const payload = line.slice(5).trim();
+  if (!payload || payload === '[DONE]') return;
+  let ev;
+  try { ev = JSON.parse(payload); } catch { return; }
+  state.sawEvent = true;
+  const delta = ev?.choices?.[0]?.delta?.content ?? ev?.choices?.[0]?.message?.content;
+  if (typeof delta === 'string') state.text += delta;
+  if (ev?.usage && typeof ev.usage === 'object') state.usage = ev.usage;
+}
+
 // Pull the assistant text and optional usage object out of an SSE stream.
 function readSseStream(raw) {
-  let text = '';
-  let sawEvent = false;
-  let usage = null;
-  for (const line of raw.split(/\r?\n/)) {
-    if (!line.startsWith('data:')) continue;
-    const payload = line.slice(5).trim();
-    if (!payload || payload === '[DONE]') continue;
-    let ev;
-    try { ev = JSON.parse(payload); } catch { continue; }
-    sawEvent = true;
-    const delta = ev?.choices?.[0]?.delta?.content ?? ev?.choices?.[0]?.message?.content;
-    if (typeof delta === 'string') text += delta;
-    if (ev?.usage && typeof ev.usage === 'object') usage = ev.usage;
-  }
-  return { text: sawEvent ? text : null, usage };
+  const state = createSseState();
+  for (const line of raw.split(/\r?\n/)) consumeSseLine(line, state);
+  return { text: state.sawEvent ? state.text : null, usage: state.usage };
 }
 
 function readSseText(raw) {
@@ -81,19 +86,24 @@ function extractRateLimitHeaders(headers) {
 
 // Read the body while watching for inactivity. Resolves with the text, or with
 // a stall marker when the provider goes quiet for longer than the budget.
-async function readBody(res, stallMs, onProgress) {
+async function readBody(res, stallMs, onProgress, abortController = null) {
   const streaming = /text\/event-stream/i.test(res.headers.get('content-type') || '');
   if (!streaming || !res.body) {
     const raw = await res.text();
     // Sniff mislabeled SSE responses (HTTP 200 application/json containing "data: {...}").
-    if (/^\s*data:\s*\{/m.test(raw)) return { raw, streaming: true };
-    return { raw, streaming: false };
+    if (/^\s*data:\s*\{/m.test(raw)) {
+      const parsed = readSseStream(raw);
+      return { raw, streaming: true, sseText: parsed.text, sseUsage: parsed.usage, stallMs: 0 };
+    }
+    return { raw, streaming: false, sseText: null, sseUsage: null, stallMs: 0 };
   }
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
   let raw = '';
   let stalled = false;
   let lastCheckpoint = 0;
+  let sseBuf = '';
+  const sseState = createSseState();
   try {
     while (true) {
       // The read must be raced against the clock: a silent server leaves
@@ -111,22 +121,40 @@ async function readBody(res, stallMs, onProgress) {
       }
       if (chunk?.__stall) { stalled = true; break; }
       if (chunk.done) break;
-      raw += decoder.decode(chunk.value, { stream: true });
+      const piece = decoder.decode(chunk.value, { stream: true });
+      raw += piece;
+      sseBuf += piece;
+      let nl;
+      while ((nl = sseBuf.indexOf('\n')) >= 0) {
+        const line = sseBuf.slice(0, nl).replace(/\r$/, '');
+        sseBuf = sseBuf.slice(nl + 1);
+        consumeSseLine(line, sseState);
+      }
       if (typeof onProgress === 'function') {
         try { onProgress({ type: 'text', chars: raw.length }); } catch { /* ignore */ }
         // Rolling content checkpoint: the partial answer itself, so a stall or a
         // handoff on this route does not throw away what the model already wrote.
         if (raw.length - lastCheckpoint >= CHECKPOINT_EVERY_CHARS) {
           lastCheckpoint = raw.length;
-          const sofar = readSseText(raw) ?? '';
+          const sofar = sseState.sawEvent ? sseState.text : '';
           try { onProgress({ type: 'checkpoint', chars: sofar.length, tail: sofar.slice(-1500) }); } catch { /* ignore */ }
         }
       }
     }
+    if (sseBuf) consumeSseLine(sseBuf.replace(/\r$/, ''), sseState);
   } finally {
-    if (stalled) { try { await reader.cancel(); } catch { /* ignore */ } }
+    if (stalled) {
+      try { abortController?.abort(); } catch { /* ignore */ }
+      try { await reader.cancel(); } catch { /* ignore */ }
+    }
   }
-  return { raw, streaming: true, stallMs: stalled ? stallMs : 0 };
+  return {
+    raw,
+    streaming: true,
+    sseText: sseState.sawEvent ? sseState.text : null,
+    sseUsage: sseState.usage,
+    stallMs: stalled ? stallMs : 0,
+  };
 }
 
 export async function callRest({ route, task, cwd, filePaths, imagePaths = [], reasoningEffort = 'max', maxFileChars = 400000, stallTimeoutMs = DEFAULT_STALL_MS, onProgress = null }) {
@@ -138,7 +166,7 @@ export async function callRest({ route, task, cwd, filePaths, imagePaths = [], r
     const up = await probeTcpPort(route.baseUrl, 1000);
     if (!up) return { ok: false, skipped: true, reason: `Local service offline at ${route.baseUrl}` };
   }
-  const mappedEffort = mapReasoningEffort(reasoningEffort);
+  const mappedEffort = mapReasoningEffort(reasoningEffort, route);
   const { images, notes } = loadImages(imagePaths, cwd);
   const noteText = notes.length ? `\n\n(Uwagi o obrazach: ${notes.join('; ')})` : '';
   const userText = task + embedFiles(filePaths, cwd, maxFileChars) + noteText;
@@ -158,12 +186,32 @@ export async function callRest({ route, task, cwd, filePaths, imagePaths = [], r
     ...(wantStream ? { stream: true, stream_options: { include_usage: true } } : {}),
     ...(mappedEffort ? { reasoning_effort: mappedEffort } : {}),
   };
-  const send = (payload) => fetch(route.baseUrl.replace(/\/+$/, '') + '/chat/completions', {
+  const abortController = new AbortController();
+  const rawSend = (payload) => fetch(route.baseUrl.replace(/\/+$/, '') + '/chat/completions', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${key}`, ...(route.extraHeaders || {}) },
     body: JSON.stringify(payload),
-    signal: AbortSignal.timeout(route.timeoutMs || 60000),
+    signal: AbortSignal.any([abortController.signal, AbortSignal.timeout(route.timeoutMs || 60000)]),
   });
+  const TRANSIENT_NET_CODES = new Set(['ECONNRESET', 'ETIMEDOUT', 'UND_ERR_SOCKET']);
+  const send = async (payload) => {
+    try {
+      let r = await rawSend(payload);
+      if (r.status === 502 || r.status === 503) {
+        try { await r.body?.cancel(); } catch { /* ignore */ }
+        await new Promise((resolve) => setTimeout(resolve, 1500));
+        r = await rawSend(payload);
+      }
+      return r;
+    } catch (e) {
+      const code = e?.cause?.code || e?.code;
+      if (TRANSIENT_NET_CODES.has(code)) {
+        await new Promise((resolve) => setTimeout(resolve, 1500));
+        return await rawSend(payload);
+      }
+      throw e;
+    }
+  };
   let res;
   const FATAL_400_RE = /\b(model[\s_-]*not[\s_-]*found|invalid[\s_-]*api[\s_-]*key|authentication|unauthorized|context[\s_-]*(?:length|window)|maximum context)\b/i;
   try {
@@ -217,6 +265,15 @@ export async function callRest({ route, task, cwd, filePaths, imagePaths = [], r
         reason: clean(`HTTP 401${snippet ? ': ' + snippet : ''}`),
       };
     }
+    if (res.status === 404 || MODEL_UNAVAILABLE_PATTERNS.test(snippet)) {
+      return {
+        ok: false,
+        reasonType: 'limit',
+        limitKind: 'model_unavailable',
+        rateLimitHeaders,
+        reason: clean(`HTTP ${res.status}${snippet ? ': ' + snippet : ''}`),
+      };
+    }
     const isLimit = res.status === 429 || res.status === 402 || LIMIT_BODY_PATTERNS.test(snippet);
     const kind = isLimit
       ? (res.status === 402 ? 'quota' : res.status === 429 ? 'rate_limit' : classifyLimit(snippet) || 'limit')
@@ -233,19 +290,18 @@ export async function callRest({ route, task, cwd, filePaths, imagePaths = [], r
   let sseUsage = null;
   let wasStreaming = false;
   try {
-    const body2 = await readBody(res, stallTimeoutMs, onProgress);
+    const body2 = await readBody(res, stallTimeoutMs, onProgress, abortController);
     if (body2.stallMs) {
       return {
         ok: false, reasonType: 'stall',
         reason: `stream stalled: no data for ${Math.round(body2.stallMs / 1000)}s (${body2.raw.length} chars received)`,
-        partialText: clean(readSseText(body2.raw) || ''),
+        partialText: clean(body2.sseText ?? readSseText(body2.raw) ?? ''),
       };
     }
     wasStreaming = Boolean(body2.streaming);
     if (wasStreaming) {
-      const parsedSse = readSseStream(body2.raw);
-      raw = parsedSse.text ?? '';
-      sseUsage = parsedSse.usage;
+      raw = body2.sseText ?? '';
+      sseUsage = body2.sseUsage ?? null;
     } else {
       raw = body2.raw;
     }

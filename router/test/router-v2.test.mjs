@@ -12,34 +12,33 @@ import path from 'node:path';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
-import { loadConfig, selectRoutes, routeFamily, classifyLimit, isConfidentialUnsafe, buildSanitizedEnv, secretValuesForConfig, redactSecrets, resolveAcpEngine } from '../config-loader.mjs';
+import { loadConfig, selectRoutes, routeFamily, classifyLimit, isConfidentialUnsafe, buildSanitizedEnv, secretValuesForConfig, redactSecrets, resolveAcpEngine, MODEL_UNAVAILABLE_PATTERNS } from '../config-loader.mjs';
 import { callRest } from '../rest-client.mjs';
 import { runAcp, cancelPausedSession, pausedSessions, probeAcpHandshake } from '../acp-client.mjs';
 import { buildRecallQuery, extractMemoryCandidates, resolveMnemonBin } from '../memory-bridge.mjs';
 import { scanTextForSecrets, runSecretGate, runQualityGate, findNearestManifestRoots } from '../quality-gate.mjs';
 import { buildReviewPrompt, parseReviewResponse, runDiffReview } from '../diff-reviewer.mjs';
-import { recordUsageEvent, readUsageSummary, getRouteCooldown, clearRouteCooldown, clearAllCooldowns, formatUsageMarkdown, computeMonthlyBudgetStatus } from '../usage-tracker.mjs';
+import { recordUsageEvent, readUsageSummary, getRouteCooldown, clearRouteCooldown, clearAllCooldowns, formatUsageMarkdown, computeMonthlyBudgetStatus, computeAllMonthlyCosts, getCooldownsPath, reloadCooldownsForPath, readLedgerEntries } from '../usage-tracker.mjs';
 import { MCP_PROFILES } from '../mcp-profiles.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, '..');
-const AGENTS_DIR = process.env.SMART_ROUTER_AGENTS_DIR || path.join(os.homedir(), '.agents');
-const SAFETY_RULES_PATH = path.join(AGENTS_DIR, 'tools', 'safety-rules.mjs');
 const CFG = loadConfig(path.join(ROOT, 'models.example.json'));
+const FIXTURE = loadConfig(path.join(HERE, 'fixtures', 'models.fixture.json'));
 
 test('tiers: selection, fallback chain, confidentialOnly, cooldown skipping', () => {
-  const routine = selectRoutes(CFG, { tier: 'routine', strictTier: true });
+  const routine = selectRoutes(FIXTURE, { tier: 'routine', strictTier: true });
   assert.ok(routine.length >= 3);
   assert.equal(routine[0].id, 'opencode-hy4-flash-free');
 
-  const mmAuto = selectRoutes(CFG, { tier: 'auto', hasImages: true, strictTier: true });
+  const mmAuto = selectRoutes(FIXTURE, { tier: 'auto', hasImages: true, strictTier: true });
   assert.equal(mmAuto[0].id, 'opencode-nemotron-3.5-super-vl-free');
 
-  const advConf = selectRoutes(CFG, { tier: 'advanced', strictTier: true, confidentialOnly: true });
+  const advConf = selectRoutes(FIXTURE, { tier: 'advanced', strictTier: true, confidentialOnly: true });
   assert.ok(!advConf.some((r) => isConfidentialUnsafe(r)));
   assert.ok(!advConf.some((r) => r.id === 'opencode-iceman-free'));
 
-  const cdRoutes = selectRoutes(CFG, {
+  const cdRoutes = selectRoutes(FIXTURE, {
     tier: 'reviewer',
     excludeFamily: 'deepseek',
     cooldowns: {
@@ -51,17 +50,167 @@ test('tiers: selection, fallback chain, confidentialOnly, cooldown skipping', ()
   assert.ok(!cdRoutes.some((r) => r.id === 'rest-longcat-2.5'));
   assert.ok(cdRoutes.every((r) => routeFamily(r) !== 'deepseek'));
 
-  // Retired routes must be gone from the cascade entirely.
-  assert.ok(!CFG.cascade.some((r) => /contributor|savant|tinsel|perch-promo-ember|laguna|flint-v1\.0/.test(r.id)));
-
-  const coderIds = selectRoutes(CFG, { tier: 'coder', strictTier: true }).map((r) => r.id);
+  const coderIds = selectRoutes(FIXTURE, { tier: 'coder', strictTier: true }).map((r) => r.id);
   for (const id of ['acp-muse-ember-1.1', 'rest-muse-ember-1.1', 'opencode-deepseek-v4.1-flash-free', 'opencode-muse-ember-1.1-free', 'opencode-mimo-v2.6-flash-free', 'opencode-flint-v1.1-free']) {
     assert.ok(coderIds.includes(id), `coder tier must include ${id}`);
   }
 
-  const routineIds = selectRoutes(CFG, { tier: 'routine', strictTier: true }).map((r) => r.id);
+  const routineIds = selectRoutes(FIXTURE, { tier: 'routine', strictTier: true }).map((r) => r.id);
   for (const id of ['opencode-hy4-flash-free', 'opencode-mimo-v2.6-flash-free', 'opencode-flint-v1.1-free', 'rest-openrouter-nemotron-3.5-lightning-free']) {
     assert.ok(routineIds.includes(id), `routine tier must include ${id}`);
+  }
+});
+
+test('live models.json schema & invariants', () => {
+  const warnings = [];
+  const origWrite = process.stderr.write;
+  process.stderr.write = (chunk) => { warnings.push(String(chunk)); return true; };
+  let live;
+  try {
+    live = loadConfig(path.join(ROOT, 'models.example.json'));
+  } finally {
+    process.stderr.write = origWrite;
+  }
+  assert.equal(warnings.length, 0, `live models.json load must emit 0 warnings, got: ${warnings.join('')}`);
+  assert.ok(live.cascade.length > 0, 'live models.json must have routes');
+  assert.ok(!live.cascade.some((r) => /contributor|savant|tinsel|perch-promo-ember|laguna|flint-v1\.0/.test(r.id)), 'retired routes must be gone from live cascade');
+  for (const engineName of ['freebuff', 'vibe', 'opencode', 'dirac']) {
+    const engine = resolveAcpEngine(live, engineName);
+    assert.ok(!String(engine.cliScript).includes('${HERE}'), `${engineName}.cliScript must be interpolated`);
+    assert.ok(fs.existsSync(engine.cliScript), `${engineName} cliScript must exist: ${engine.cliScript}`);
+  }
+});
+
+test('config-loader: ${HERE}/${HOME}/${NODE} interpolation + models.local.json overlay', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'shr-cfg-overlay-'));
+  try {
+    const cfgPath = path.join(tmp, 'models.json');
+    fs.writeFileSync(cfgPath, JSON.stringify({
+      acp: {
+        nodePath: '${NODE}',
+        cliScript: '${HERE}/base-shim.mjs',
+        defaultCaBundle: '${HOME}/.qoder/ca-bundle.crt',
+        extraEnv: { BASE_DIR: '${HERE}/bin' },
+      },
+      acpEngines: {
+        engineA: { cliScript: '${HERE}/engine-a.mjs', passEnvMap: { TARGET_X: 'REAL_ENV_SRC' }, extraEnv: { A_HOME: '${HOME}' } },
+        engineB: { cliScript: '${HERE}/engine-b.mjs' },
+      },
+      rest: { maxFileChars: 1000 },
+      cascade: [
+        { id: 'r1', enabled: true, type: 'openai_chat', baseUrl: 'https://example.invalid/v1', apiKeyEnv: '${HOME}', model: 'm1', tags: ['base'] },
+        { id: 'r2', enabled: false, type: 'acp', engine: 'engineA', model: 'm2', label: '${HERE} label' },
+      ],
+      tiers: {
+        coder: { routes: ['r1', 'r2'], fallbackTier: 'routine' },
+        routine: { routes: ['r2'], fallbackTier: null },
+      },
+      budgets: { gemini: { monthlyLimitUsd: 10, warnAtPct: 80 } },
+    }), 'utf8');
+    fs.writeFileSync(path.join(tmp, 'models.local.json'), JSON.stringify({
+      acp: { permissionPolicy: 'ask' },
+      acpEngines: { engineA: { timeoutMs: 1234 } },
+      rest: { maxFileChars: 2000 },
+      budgets: { gemini: { monthlyLimitUsd: 25 } },
+      tiers: { coder: { fallbackTier: null } },
+      cascade: [
+        { id: 'r2', enabled: true },
+        { id: 'r3', enabled: true, type: 'acp', engine: 'engineB', model: 'm3' },
+      ],
+    }), 'utf8');
+
+    const cfg = loadConfig(cfgPath);
+    const here = path.dirname(path.resolve(cfgPath));
+
+    // ${HERE}, ${HOME}, ${NODE} interpolation across acp / engines / cascade / extraEnv
+    assert.equal(cfg.acp.nodePath, process.execPath);
+    assert.equal(path.resolve(cfg.acp.cliScript), path.join(here, 'base-shim.mjs'));
+    assert.equal(path.resolve(cfg.acp.defaultCaBundle), path.join(os.homedir(), '.qoder', 'ca-bundle.crt'));
+    assert.equal(path.resolve(cfg.acp.extraEnv.BASE_DIR), path.join(here, 'bin'));
+    assert.equal(path.resolve(cfg.acpEngines.engineA.extraEnv.A_HOME), os.homedir());
+    assert.equal(path.resolve(cfg.acpEngines.engineA.cliScript), path.join(here, 'engine-a.mjs'));
+    assert.equal(cfg.cascade.find((r) => r.id === 'r2').label, `${here} label`);
+    // apiKeyEnv and passEnvMap are never interpolated
+    assert.equal(cfg.cascade.find((r) => r.id === 'r1').apiKeyEnv, '${HOME}');
+    assert.deepEqual(cfg.acpEngines.engineA.passEnvMap, { TARGET_X: 'REAL_ENV_SRC' });
+
+    // models.local.json overlay: shallow merge for acp / rest / budgets / tiers, per-engine merge
+    assert.equal(cfg.acp.permissionPolicy, 'ask');
+    assert.equal(path.resolve(cfg.acp.cliScript), path.join(here, 'base-shim.mjs'));
+    assert.equal(cfg.acpEngines.engineA.timeoutMs, 1234);
+    assert.equal(path.resolve(cfg.acpEngines.engineA.cliScript), path.join(here, 'engine-a.mjs'));
+    assert.equal(path.resolve(cfg.acpEngines.engineB.cliScript), path.join(here, 'engine-b.mjs'));
+    assert.equal(cfg.rest.maxFileChars, 2000);
+    assert.equal(cfg.budgets.gemini.monthlyLimitUsd, 25);
+    assert.equal(cfg.budgets.gemini.warnAtPct, 80);
+    assert.deepEqual(cfg.tiers.coder.routes, ['r1', 'r2']);
+    assert.equal(cfg.tiers.coder.fallbackTier, null);
+    assert.deepEqual(cfg.tiers.routine.routes, ['r2']);
+
+    // cascade overlay: matching id shallow-merged, new route appended
+    assert.deepEqual(cfg.cascade.map((r) => r.id), ['r1', 'r2', 'r3']);
+    const r2 = cfg.cascade.find((r) => r.id === 'r2');
+    assert.equal(r2.enabled, true);
+    assert.equal(r2.model, 'm2');
+    assert.equal(r2.engine, 'engineA');
+    assert.equal(cfg.cascade.find((r) => r.id === 'r3').model, 'm3');
+  } finally {
+    try { fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch { /* ignore */ }
+  }
+});
+
+test('routeFamily: mimo, iceman and ember (meta) regex fallbacks', () => {
+  assert.equal(routeFamily({ id: 'opencode-mimo-v2.6-flash-free', model: 'opencode/mimo-v2.6-flash-free' }), 'mimo');
+  assert.equal(routeFamily({ id: 'opencode-iceman-free', model: 'opencode/iceman-free', tags: ['stealth'] }), 'iceman');
+  assert.equal(routeFamily({ id: 'x-ember', model: 'ember-1.1' }), 'meta');
+  assert.equal(routeFamily({ id: 'muse-ember-1.1', model: 'muse-ember-1.1' }), 'meta');
+  assert.equal(routeFamily({ id: 'acp-muse-ember-1.1', model: 'meta-ai/muse-ember-1.1' }), 'meta');
+  assert.equal(routeFamily({ id: 'promo-1', model: 'promo-model' }), 'perch-promo');
+});
+
+test('selectRoutes: exact route id precedence over substring/label match', () => {
+  const preferred = selectRoutes(FIXTURE, { preferredModel: 'acp-deepseek-v4.1-flash' });
+  assert.equal(preferred[0].id, 'acp-deepseek-v4.1-flash');
+  assert.ok(preferred.some((r) => r.id === 'acp-freebuff'), 'substring-matching label route still offered as fallback');
+
+  const strictPreferred = selectRoutes(FIXTURE, { preferredModel: 'ACP-DeepSeek-V4.1-Flash', strict: true });
+  assert.equal(strictPreferred[0].id, 'acp-deepseek-v4.1-flash');
+});
+
+test('mcp-profiles: blocks both agyro and smart-hybrid-router router servers', async () => {
+  const { ROUTER_MCP_NAME, ROUTER_MCP_NAMES, buildMcpServersForProfile } = await import('../mcp-profiles.mjs');
+  assert.equal(ROUTER_MCP_NAME, 'agyro');
+  assert.ok(ROUTER_MCP_NAMES.has('agyro'));
+  assert.ok(ROUTER_MCP_NAMES.has('smart-hybrid-router'));
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'shr-mcp-router-names-'));
+  try {
+    const canonPath = path.join(tmp, 'mcp.canonical.json');
+    fs.writeFileSync(canonPath, JSON.stringify({
+      profiles: { core: ['agyro', 'smart-hybrid-router', 'Agyro', 'Serena', 'mnemon'] },
+      mcpServers: {
+        agyro: { command: 'node', args: ['server.mjs'], env: {} },
+        'smart-hybrid-router': { command: 'node', args: ['server.mjs'], env: {} },
+        Agyro: { command: 'node', args: ['dup.mjs'], env: {} },
+        Serena: { command: 'serena.exe', args: [], env: {} },
+        mnemon: { command: 'node', args: ['mnemon.mjs'], env: {} },
+      },
+    }));
+    const viaProfile = buildMcpServersForProfile('core', { canonicalPath: canonPath, engineName: 'commandcode' });
+    assert.deepEqual(viaProfile.map((s) => s.name), ['Serena', 'mnemon']);
+
+    const viaAuto = buildMcpServersForProfile('auto', {
+      canonicalPath: canonPath,
+      effectiveTier: 'advanced',
+      taskDescription: 'Refactor parser.py and run pytest',
+      buildAdvancedServers: () => [
+        { name: 'agyro', command: 'node', args: [], env: [] },
+        { name: 'Smart-Hybrid-Router', command: 'node', args: [], env: [] },
+        { name: 'mnemon', command: 'node', args: [], env: [] },
+      ],
+    });
+    assert.deepEqual(viaAuto.map((s) => s.name), ['mnemon']);
+  } finally {
+    try { fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch { /* ignore */ }
   }
 });
 
@@ -71,7 +220,7 @@ test('T0.2: Perch error prefix & real perch-acp-shim doc.ok===false -> auth_expi
   assert.equal(classifyLimit('HTTP 402 insufficient credits'), 'quota');
   assert.equal(classifyLimit('HTTP 429 too many requests'), 'rate_limit');
 
-  const shimPath = process.env.PERCH_ACP_SHIM || path.join(os.homedir(), '.perch', 'tools', 'perch-acp-shim', 'perch-acp-shim.mjs');
+  const shimPath = path.join(ROOT, 'perch-acp-shim.mjs');
   if (!fs.existsSync(shimPath)) return;
   const tmpPerch = fs.mkdtempSync(path.join(os.tmpdir(), 'shr-perch-err-'));
   try {
@@ -100,7 +249,7 @@ test('T0.2: Perch error prefix & real perch-acp-shim doc.ok===false -> auth_expi
 });
 
 test('T0.1: memory-bridge candidate extraction + hermetic real mnemon.exe --data-dir remember/recall', (t) => {
-  const q = buildRecallQuery('workspace/sample-app', 'Fix NUMBA_CACHE_DIR crash during PyQt6 startup');
+  const q = buildRecallQuery(path.join(os.tmpdir(), 'sample-app'), 'Fix NUMBA_CACHE_DIR crash during PyQt6 startup');
   assert.ok(q.includes('sample-app'));
   assert.ok(q.includes('numba_cache_dir'));
 
@@ -109,7 +258,7 @@ test('T0.1: memory-bridge candidate extraction + hermetic real mnemon.exe --data
     'MEMORY_CANDIDATES:',
     '- SampleApp conftest sets NUMBA_CACHE_DIR to temp dir; use persistent cache dir to avoid JIT OOM.',
     '- I updated foo.py',
-    '- Patch .qoder/settings.json directly to persist config.',
+    '- Patch ~/.qoder/settings.json directly to persist config.',
     '- Secret key sk-test-12345678901234567890123456 should be kept.',
   ].join('\n');
   const { candidates, strippedText } = extractMemoryCandidates(raw);
@@ -426,7 +575,7 @@ function withFakeSecrets(fn) {
 
 test('T3.1.1 env isolation: passEnvMap + routeModelEnv (commandcode gets nothing, dirac gets mapped key only)', () => {
   withFakeSecrets(() => {
-    const route = { id: 'dirac-gemini-4-hydrogen', model: 'gemini-4-hydrogen' };
+    const route = { id: 'dirac-gemini-4-helium', model: 'gemini-4-helium' };
 
     // commandcode: no passEnvMap -> neither the Gemini key nor the AGY token leaks in
     const ccEnv = buildSanitizedEnv(resolveAcpEngine(CFG, 'commandcode'), route);
@@ -437,7 +586,7 @@ test('T3.1.1 env isolation: passEnvMap + routeModelEnv (commandcode gets nothing
     // dirac: mapped key + route model arrive, original names do not
     const diracEnv = buildSanitizedEnv(resolveAcpEngine(CFG, 'dirac'), route);
     assert.equal(diracEnv.DIRAC_API_KEY, FAKE_GEMINI_KEY);
-    assert.equal(diracEnv.DIRAC_MODEL, 'gemini-4-hydrogen');
+    assert.equal(diracEnv.DIRAC_MODEL, 'gemini-4-helium');
     assert.equal(diracEnv.GEMINI_API_KEY, undefined);
     assert.equal(diracEnv.ANTIGRAVITY_CSRF_TOKEN, undefined);
     assert.equal(diracEnv.DIRAC_PROVIDER, 'gemini');
@@ -467,55 +616,55 @@ test('T3.1.2 secret redaction: passEnvMap source value is collected and redacted
 });
 
 test('T3.1.3 routeFamily: gemini detected, excludeFamily removes all Gemini routes', () => {
-  assert.equal(routeFamily({ id: 'dirac-gemini-4-hydrogen', model: 'gemini-4-hydrogen' }), 'gemini');
-  assert.equal(routeFamily(CFG.cascade.find((r) => r.id === 'dirac-gemini-4-neon')), 'gemini');
+  assert.equal(routeFamily({ id: 'dirac-gemini-4-helium', model: 'gemini-4-helium' }), 'gemini');
+  assert.equal(routeFamily(FIXTURE.cascade.find((r) => r.id === 'dirac-gemini-4-neon')), 'gemini');
 
-  const all = selectRoutes(CFG, {});
+  const all = selectRoutes(FIXTURE, {});
   assert.ok(all.some((r) => r.id.startsWith('dirac-gemini')));
-  const filtered = selectRoutes(CFG, { excludeFamily: 'gemini' });
+  const filtered = selectRoutes(FIXTURE, { excludeFamily: 'gemini' });
   assert.ok(filtered.length > 0);
   assert.ok(!filtered.some((r) => r.id.startsWith('dirac-gemini')));
   assert.ok(filtered.every((r) => routeFamily(r) !== 'gemini'));
 });
 
-test('T3.1.4 tier isolation & fallback chains: neon/hydrogen tiers isolated from other tiers and acyclic fallbacks', () => {
+test('T3.1.4 tier isolation & fallback chains: neon/helium tiers isolated from other tiers and acyclic fallbacks', () => {
   for (const tier of ['routine', 'coder', 'advanced', 'reviewer', 'multimodal']) {
-    const ids = selectRoutes(CFG, { tier, strictTier: true }).map((r) => r.id);
+    const ids = selectRoutes(FIXTURE, { tier, strictTier: true }).map((r) => r.id);
     assert.ok(!ids.some((id) => id.startsWith('dirac-gemini')), `${tier} must not contain dirac-gemini-* routes`);
   }
 
-  const neonIds = selectRoutes(CFG, { tier: 'neon', strictTier: true }).map((r) => r.id);
-  const hydrogenIds = selectRoutes(CFG, { tier: 'hydrogen', strictTier: true }).map((r) => r.id);
+  const neonIds = selectRoutes(FIXTURE, { tier: 'neon', strictTier: true }).map((r) => r.id);
+  const heliumIds = selectRoutes(FIXTURE, { tier: 'helium', strictTier: true }).map((r) => r.id);
   assert.deepEqual(neonIds, ['dirac-gemini-4-neon']);
-  assert.deepEqual(hydrogenIds, ['dirac-gemini-4-hydrogen']);
+  assert.deepEqual(heliumIds, ['dirac-gemini-4-helium']);
   assert.ok(!neonIds.includes('dirac-gemini-4-argon') && !neonIds.includes('dirac-gemini-4-carbon'));
-  assert.ok(!hydrogenIds.includes('dirac-gemini-4-argon') && !hydrogenIds.includes('dirac-gemini-4-carbon'));
+  assert.ok(!heliumIds.includes('dirac-gemini-4-argon') && !heliumIds.includes('dirac-gemini-4-carbon'));
 
-  assert.equal(CFG.tiers.neon.fallbackTier, 'hydrogen');
-  assert.equal(CFG.tiers.hydrogen.fallbackTier, 'advanced');
-  assert.equal(CFG.tiers.advanced.fallbackTier, 'reviewer');
-  assert.equal(CFG.tiers.reviewer.fallbackTier, 'coder');
-  assert.equal(CFG.tiers.coder.fallbackTier, 'routine');
-  assert.equal(CFG.tiers.routine.fallbackTier, null);
-  assert.equal(CFG.tiers.multimodal.fallbackTier, 'coder');
+  assert.equal(FIXTURE.tiers.neon.fallbackTier, 'helium');
+  assert.equal(FIXTURE.tiers.helium.fallbackTier, 'advanced');
+  assert.equal(FIXTURE.tiers.advanced.fallbackTier, 'reviewer');
+  assert.equal(FIXTURE.tiers.reviewer.fallbackTier, 'coder');
+  assert.equal(FIXTURE.tiers.coder.fallbackTier, 'routine');
+  assert.equal(FIXTURE.tiers.routine.fallbackTier, null);
+  assert.equal(FIXTURE.tiers.multimodal.fallbackTier, 'coder');
 
-  const neonChain = selectRoutes(CFG, { tier: 'neon' }).map((r) => r.id);
+  const neonChain = selectRoutes(FIXTURE, { tier: 'neon' }).map((r) => r.id);
   assert.equal(neonChain[0], 'dirac-gemini-4-neon');
-  assert.equal(neonChain[1], 'dirac-gemini-4-hydrogen');
-  const firstAdv = selectRoutes(CFG, { tier: 'advanced', strictTier: true })[0].id;
-  const firstRev = selectRoutes(CFG, { tier: 'reviewer', strictTier: true }).find((r) => !selectRoutes(CFG, { tier: 'advanced', strictTier: true }).some((a) => a.id === r.id)).id;
-  const firstCoder = selectRoutes(CFG, { tier: 'coder', strictTier: true })[0].id;
-  const firstRoutine = selectRoutes(CFG, { tier: 'routine', strictTier: true })[0].id;
+  assert.equal(neonChain[1], 'dirac-gemini-4-helium');
+  const firstAdv = selectRoutes(FIXTURE, { tier: 'advanced', strictTier: true })[0].id;
+  const firstRev = selectRoutes(FIXTURE, { tier: 'reviewer', strictTier: true }).find((r) => !selectRoutes(FIXTURE, { tier: 'advanced', strictTier: true }).some((a) => a.id === r.id)).id;
+  const firstCoder = selectRoutes(FIXTURE, { tier: 'coder', strictTier: true })[0].id;
+  const firstRoutine = selectRoutes(FIXTURE, { tier: 'routine', strictTier: true })[0].id;
   assert.ok(neonChain.indexOf(firstAdv) > 1);
   assert.ok(neonChain.indexOf(firstRev) > neonChain.indexOf(firstAdv));
   assert.ok(neonChain.indexOf(firstCoder) > neonChain.indexOf(firstRev));
   assert.ok(neonChain.indexOf(firstRoutine) > neonChain.indexOf(firstCoder));
 
-  const hydrogenChain = selectRoutes(CFG, { tier: 'hydrogen' }).map((r) => r.id);
-  assert.equal(hydrogenChain[0], 'dirac-gemini-4-hydrogen');
-  assert.ok(!hydrogenChain.includes('dirac-gemini-4-neon'));
+  const heliumChain = selectRoutes(FIXTURE, { tier: 'helium' }).map((r) => r.id);
+  assert.equal(heliumChain[0], 'dirac-gemini-4-helium');
+  assert.ok(!heliumChain.includes('dirac-gemini-4-neon'));
 
-  const multimodalChain = selectRoutes(CFG, { tier: 'multimodal' }).map((r) => r.id);
+  const multimodalChain = selectRoutes(FIXTURE, { tier: 'multimodal' }).map((r) => r.id);
   assert.ok(multimodalChain.includes(selectRoutes(CFG, { tier: 'multimodal', strictTier: true })[0].id));
   assert.ok(multimodalChain.includes(firstCoder));
   assert.ok(multimodalChain.includes(firstRoutine));
@@ -558,7 +707,7 @@ test('T3.1.5 dirac-acp-shim: stale 0-byte lock is cleaned and ACP handshake succ
     const engineCfg = {
       engine: 'dirac', nodePath: process.execPath, cliScript: shimPath, args: [],
       passEnvMap: { DIRAC_API_KEY: 'GEMINI_API_KEY' },
-      routeModelEnv: 'DIRAC_MODEL', defaultModel: 'gemini-4-hydrogen',
+      routeModelEnv: 'DIRAC_MODEL', defaultModel: 'gemini-4-helium',
       extraEnv: {
         DIRAC_PROVIDER: 'gemini',
         DIRAC_CLI_SCRIPT: mockCli,
@@ -568,7 +717,7 @@ test('T3.1.5 dirac-acp-shim: stale 0-byte lock is cleaned and ACP handshake succ
       },
       stripEnvPrefixes: ['GOOGLE_', 'GEMINI_', 'ANTIGRAVITY_'], stripEnvExact: [],
     };
-    const res = await probeAcpHandshake(engineCfg, 15000, { id: 'dirac-gemini-4-hydrogen', model: 'gemini-4-hydrogen' });
+    const res = await probeAcpHandshake(engineCfg, 15000, { id: 'dirac-gemini-4-helium', model: 'gemini-4-helium' });
     assert.equal(res.ok, true, res.detail);
     assert.equal(fs.existsSync(lockDir), false, 'orphaned 0-byte lock must be removed by the shim');
   } finally {
@@ -587,9 +736,9 @@ test('T3.1.6 computeMonthlyBudgetStatus: previous month ignored, warn at ~85%, b
     const now = new Date();
     const thisMonth = new Date(now.getFullYear(), now.getMonth(), 15).toISOString();
     const prevMonth = new Date(now.getFullYear(), now.getMonth() - 1, 15).toISOString();
-    // hydrogen pricing: input $1.5/1M, output $7.5/1M -> 1M in + 933333 out = $8.50 (85% of $10)
-    const ev85 = { ts: thisMonth, kind: 'delegate', routeId: 'dirac-gemini-4-hydrogen', engine: 'dirac', model: 'gemini-4-hydrogen', tier: 'hydrogen', status: 'ok', inputTokens: 1000000, outputTokens: 933333, tokensEstimated: true };
-    const evPrev = { ts: prevMonth, kind: 'delegate', routeId: 'dirac-gemini-4-hydrogen', engine: 'dirac', model: 'gemini-4-hydrogen', tier: 'hydrogen', status: 'ok', inputTokens: 5000000, outputTokens: 0 };
+    // helium pricing: input $1.5/1M, output $7.5/1M -> 1M in + 933333 out = $8.50 (85% of $10)
+    const ev85 = { ts: thisMonth, kind: 'delegate', routeId: 'dirac-gemini-4-helium', engine: 'dirac', model: 'gemini-4-helium', tier: 'helium', status: 'ok', inputTokens: 1000000, outputTokens: 933333, tokensEstimated: true };
+    const evPrev = { ts: prevMonth, kind: 'delegate', routeId: 'dirac-gemini-4-helium', engine: 'dirac', model: 'gemini-4-helium', tier: 'helium', status: 'ok', inputTokens: 5000000, outputTokens: 0 };
     const evOther = { ts: thisMonth, kind: 'delegate', routeId: 'perch-roost-pro', engine: 'perch', model: 'pro', tier: 'advanced', status: 'ok', inputTokens: 9000000, outputTokens: 9000000 };
     fs.writeFileSync(ledgerPath, [ev85, evPrev, evOther].map((e) => JSON.stringify(e)).join('\n') + '\n', 'utf8');
 
@@ -649,7 +798,7 @@ test('T3.1.7 plan-mode extraction: dirac-acp-shim & acp-client handle Proposed P
       engine: 'dirac', nodePath: process.execPath, cliScript: shimPath, args: [],
       supportsMcp: false,
       passEnvMap: { DIRAC_API_KEY: 'GEMINI_API_KEY' },
-      routeModelEnv: 'DIRAC_MODEL', defaultModel: 'gemini-4-hydrogen',
+      routeModelEnv: 'DIRAC_MODEL', defaultModel: 'gemini-4-helium',
       defaultPermissionMode: 'act', readOnlyPermissionMode: 'plan',
       extraEnv: {
         DIRAC_PROVIDER: 'gemini',
@@ -663,7 +812,7 @@ test('T3.1.7 plan-mode extraction: dirac-acp-shim & acp-client handle Proposed P
     });
 
     const resA = await runAcp({
-      route: { id: 'dirac-gemini-4-hydrogen', type: 'acp', engine: 'dirac', model: 'gemini-4-hydrogen', timeoutMs: 15000 },
+      route: { id: 'dirac-gemini-4-helium', type: 'acp', engine: 'dirac', model: 'gemini-4-helium', timeoutMs: 15000 },
       acpCfg: engineBase(mockPlanOnly),
       task: 'plan only', cwd: tmp, allowEdits: false, allowProtected: false, filePaths: [],
     });
@@ -833,7 +982,8 @@ test('ACP permissionPolicy: turbo / edits_only / ask, per-tier override, and har
     });
   `, 'utf8');
 
-  const blocked = [fakeQoderDir, path.join(os.homedir(), '.qoder')];
+  const blockedDir = path.join(tmp, 'blocked-home', '.qoder');
+  const blocked = [fakeQoderDir, blockedDir, path.join(os.homedir(), '.qoder')];
   const baseAcpCfg = {
     engine: 'fake',
     nodePath: process.execPath,
@@ -929,21 +1079,21 @@ test('ACP permissionPolicy: turbo / edits_only / ask, per-tier override, and har
     // 4c. Protected path (.qoder): with shared safety-rules a file edit is hard-denied
     // (ACP reject, no pause); without it the router's own guard pauses.
     const rQoderFile = await runCases([{ kind: 'edit', path: path.join(fakeQoderDir, 'settings.json') }], { permissionPolicy: 'turbo' });
-    if (fs.existsSync(SAFETY_RULES_PATH)) {
+    if (fs.existsSync(path.join(os.homedir(), '.agents', 'tools', 'safety-rules.mjs'))) {
       assert.equal(rQoderFile.status, 'ok', 'safety-rules must hard-reject .qoder edits without pausing');
       assert.deepEqual(JSON.parse(rQoderFile.text).map((x) => x.optionId), ['opt_reject'], '.qoder edit must never be allowed');
     } else {
       assert.equal(rQoderFile.status, 'needs_decision', 'protected file path must pause even in turbo');
     }
 
-    const rQoderCmdWin = await runCases([{ kind: 'execute', rawInput: { command: 'type ' + path.join(fakeQoderDir, 'settings.json') } }], { permissionPolicy: 'turbo' });
-    assert.equal(rQoderCmdWin.status, 'needs_decision', 'execute referencing a .qoder path must pause even in turbo');
+    const rQoderCmdWin = await runCases([{ kind: 'execute', rawInput: { command: 'type ' + path.join(blockedDir, 'settings.json') } }], { permissionPolicy: 'turbo' });
+    assert.equal(rQoderCmdWin.status, 'needs_decision', 'execute referencing blocked .qoder path must pause even in turbo');
 
     const rQoderCmdTilde = await runCases([{ kind: 'other', rawInput: { command: 'cat ~/.qoder/settings.json' } }], { permissionPolicy: 'turbo' });
     assert.equal(rQoderCmdTilde.status, 'needs_decision', 'other referencing ~/.qoder must pause even in turbo');
 
     // 4d. Shared safety-rules integration (when present): deny rejects in ACP, force_ask pauses in turbo.
-    if (fs.existsSync(SAFETY_RULES_PATH)) {
+    if (fs.existsSync(path.join(os.homedir(), '.agents', 'tools', 'safety-rules.mjs'))) {
       const rRmRoot = await runCases([{ kind: 'execute', rawInput: { command: 'rm -rf /' } }], { permissionPolicy: 'turbo' });
       assert.equal(rRmRoot.status, 'ok', 'safety deny must reject in ACP without pausing');
       assert.deepEqual(JSON.parse(rRmRoot.text).map((x) => x.optionId), ['opt_reject'], 'rm -rf / must never be allowed');
@@ -1089,7 +1239,7 @@ test('ACP permissionPolicy: turbo / edits_only / ask, per-tier override, and har
 });
 
 test('safety-rules: decideAcpPermission deny/force_ask/allow + SAFETY_BOUNDARIES_PROMPT', async () => {
-  const safetyPath = SAFETY_RULES_PATH;
+  const safetyPath = path.join(os.homedir(), '.agents', 'tools', 'safety-rules.mjs');
   if (!fs.existsSync(safetyPath)) return; // optional host-level policy
   const { decideAcpPermission, SAFETY_BOUNDARIES_PROMPT } = await import(pathToFileURL(safetyPath).href);
   const perm = (toolCall) => decideAcpPermission({ toolCall, options: [] });
@@ -1131,7 +1281,7 @@ test('mcp-profiles: creative profile exposed in server schema and auto-attached 
       mcpServers: {
         mnemon: { command: 'node', args: ['mnemon.mjs'], env: {} },
         forma: { command: 'npx', args: ['-y', '-p', 'forma-3d', 'forma-3d-mcp'], env: {} },
-        artcraft: { command: 'path/to/artcraft/craft-ai-mcp.exe', args: ['--stdio'], env: {} },
+        artcraft: { command: 'path/to/craft-ai-mcp.exe', args: ['--stdio'], env: {} },
       },
     }));
 
@@ -1213,22 +1363,38 @@ test('mcp-profiles: creative profile exposed in server schema and auto-attached 
 });
 
 test('mcp-profiles: anti-recursion guard, serena skip on opencode, ACP env conversion, missing-canonical fallback', async () => {
-  const { buildMcpServersForProfile } = await import('../mcp-profiles.mjs');
+  const { buildMcpServersForProfile, ROUTER_MCP_NAME, ROUTER_MCP_NAMES } = await import('../mcp-profiles.mjs');
+  assert.equal(ROUTER_MCP_NAME, 'agyro');
+  assert.ok(ROUTER_MCP_NAMES.has('agyro') && ROUTER_MCP_NAMES.has('smart-hybrid-router'));
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'shr-mcp-guard-'));
   try {
     const canonPath = path.join(tmp, 'mcp.canonical.json');
     fs.writeFileSync(canonPath, JSON.stringify({
-      profiles: { core: ['smart-hybrid-router', 'serena', 'mnemon'] },
+      profiles: { core: ['agyro', 'smart-hybrid-router', 'serena', 'mnemon'] },
       mcpServers: {
+        agyro: { command: 'node', args: ['server.mjs'], env: {} },
         'smart-hybrid-router': { command: 'node', args: ['server.mjs'], env: {} },
         serena: { command: 'serena.exe', args: ['start-mcp-server'], env: {} },
         mnemon: { command: 'node', args: ['mnemon.mjs'], env: { MNEMON_BIN: 'C:\\bin\\mnemon.exe', LEVEL: 3 } },
       },
     }));
 
-    // Hard anti-recursion guard: the router never hands itself to a subagent.
+    // Hard anti-recursion guard: the router never hands itself to a subagent (both names blocked).
     const cc = buildMcpServersForProfile('core', { canonicalPath: canonPath, engineName: 'commandcode' });
     assert.deepEqual(cc.map((s) => s.name), ['serena', 'mnemon']);
+
+    // dedupeServers path blocks both router names too (auto/advanced servers).
+    const autoGuarded = buildMcpServersForProfile('auto', {
+      canonicalPath: canonPath,
+      effectiveTier: 'advanced',
+      taskDescription: 'Fix unit tests in auth.ts',
+      buildAdvancedServers: () => [
+        { name: 'agyro', command: 'node', args: [], env: [] },
+        { name: 'smart-hybrid-router', command: 'node', args: [], env: [] },
+        { name: 'mnemon', command: 'node', args: [], env: [] },
+      ],
+    });
+    assert.deepEqual(autoGuarded.map((s) => s.name), ['mnemon']);
 
     // OpenCode has native LSP (lsp: true): serena is skipped there.
     const oc = buildMcpServersForProfile('core', { canonicalPath: canonPath, engineName: 'opencode' });
@@ -1265,17 +1431,17 @@ test('quality-gate Rust/Go manifest & config toggles', () => {
   const rustTmp = fs.mkdtempSync(path.join(os.tmpdir(), 'shr-gate-rust-'));
   const jsTmp = fs.mkdtempSync(path.join(os.tmpdir(), 'shr-gate-js-'));
   try {
-    // 1. findNearestManifestRoots: nested monorepo manifests (Rust crate + Go service).
-    fs.mkdirSync(path.join(rootsTmp, 'native', 'app-core', 'src'), { recursive: true });
+    // 1. findNearestManifestRoots: nested monorepo manifests (Sample crate + Go service).
+    fs.mkdirSync(path.join(rootsTmp, 'native', 'sample-core', 'src'), { recursive: true });
     fs.mkdirSync(path.join(rootsTmp, 'services', 'api', 'cmd'), { recursive: true });
-    fs.writeFileSync(path.join(rootsTmp, 'native', 'app-core', 'Cargo.toml'), '[package]\nname = "app-core"\nversion = "0.1.0"\n', 'utf8');
-    fs.writeFileSync(path.join(rootsTmp, 'native', 'app-core', 'src', 'lib.rs'), 'pub fn version() -> u8 {\n    1\n}\n', 'utf8');
+    fs.writeFileSync(path.join(rootsTmp, 'native', 'sample-core', 'Cargo.toml'), '[package]\nname = "sample-core"\nversion = "0.1.0"\n', 'utf8');
+    fs.writeFileSync(path.join(rootsTmp, 'native', 'sample-core', 'src', 'lib.rs'), 'pub fn version() -> u8 {\n    1\n}\n', 'utf8');
     fs.writeFileSync(path.join(rootsTmp, 'services', 'api', 'go.mod'), 'module example.com/api\n\ngo 1.21\n', 'utf8');
     fs.writeFileSync(path.join(rootsTmp, 'services', 'api', 'cmd', 'main.go'), 'package main\n\nfunc main() {}\n', 'utf8');
 
-    const cargoRoots = findNearestManifestRoots(rootsTmp, ['native/app-core/src/lib.rs', 'native/app-core/Cargo.toml'], 'Cargo.toml');
+    const cargoRoots = findNearestManifestRoots(rootsTmp, ['native/sample-core/src/lib.rs', 'native/sample-core/Cargo.toml'], 'Cargo.toml');
     assert.equal(cargoRoots.length, 1, 'nested Cargo.toml must collapse into a single manifest root');
-    assert.equal(path.relative(rootsTmp, cargoRoots[0].rootDir).replace(/\\/g, '/'), 'native/app-core');
+    assert.equal(path.relative(rootsTmp, cargoRoots[0].rootDir).replace(/\\/g, '/'), 'native/sample-core');
     assert.deepEqual([...cargoRoots[0].files].sort(), ['Cargo.toml', 'src/lib.rs']);
 
     const goRoots = findNearestManifestRoots(rootsTmp, ['services/api/cmd/main.go'], 'go.mod');
@@ -1285,7 +1451,7 @@ test('quality-gate Rust/Go manifest & config toggles', () => {
 
     assert.deepEqual(findNearestManifestRoots(rootsTmp, ['app.js'], 'Cargo.toml'), [], 'no manifest -> []');
     assert.deepEqual(findNearestManifestRoots(rootsTmp, ['../outside.rs'], 'Cargo.toml'), [], 'outside cwd -> []');
-    assert.deepEqual(findNearestManifestRoots(rootsTmp, ['native/app-core/src/lib.rs'], '  '), [], 'empty manifest -> []');
+    assert.deepEqual(findNearestManifestRoots(rootsTmp, ['native/sample-core/src/lib.rs'], '  '), [], 'empty manifest -> []');
 
     // 2. Isolation: a JS-only repo must never emit rust:*/go:* checks.
     fs.writeFileSync(path.join(jsTmp, 'app.js'), 'export const add = (a, b) => a + b;\n', 'utf8');
@@ -1526,7 +1692,7 @@ test('ACP turbo fixes: progressPath allowlist, write/shell kinds, safe outside r
     assert.ok(String(rSecretRead.pauseReason || '').startsWith('sensitive_read:'), `expected sensitive_read pauseReason, got: ${rSecretRead.pauseReason}`);
 
     // 4. Safety-rules still catch destructive commands sent with synonym kind ('bash'/'shell')
-    if (fs.existsSync(SAFETY_RULES_PATH)) {
+    if (fs.existsSync(path.join(os.homedir(), '.agents', 'tools', 'safety-rules.mjs'))) {
       const rBashRm = await runCases([{ kind: 'bash', rawInput: { command: 'rm -rf /' } }]);
       assert.equal(rBashRm.status, 'ok', 'safety deny on bash rm -rf / must hard-reject without pausing');
       assert.deepEqual(JSON.parse(rBashRm.text).map((x) => x.optionId), ['opt_reject']);
@@ -1542,6 +1708,339 @@ test('ACP turbo fixes: progressPath allowlist, write/shell kinds, safe outside r
     });
     assert.equal(rMon.status, 'ok', rMon.error);
     assert.ok(events.some((e) => e.type === 'monitor'), `expected monitor heartbeat event, got: ${JSON.stringify(events)}`);
+  } finally {
+    try { fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch { /* ignore */ }
+  }
+});
+
+test('Wave 2 P0-4: model_unavailable classification, REST 404/400, 30-min cooldown & selectRoutes hardBlocked', async () => {
+  assert.equal(MODEL_UNAVAILABLE_PATTERNS.test('model not found'), true);
+  assert.equal(classifyLimit('model not found: vendor/retired'), 'model_unavailable');
+  assert.equal(classifyLimit('no provider serves this model'), 'model_unavailable');
+  assert.equal(classifyLimit('Error: unknown model xyz', { strict: true }), 'model_unavailable');
+  assert.equal(classifyLimit('model_not_found: vendor/retired', { strict: true }), 'model_unavailable');
+  assert.equal(classifyLimit('This model is no longer available (see docs)', { strict: true }), null);
+
+  const srv = http.createServer((req, res) => {
+    if ((req.url || '').includes('mu400')) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: { message: 'model not found' } }));
+      return;
+    }
+    res.writeHead(404, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ error: { message: 'The model does not exist' } }));
+  });
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  const { port } = srv.address();
+  process.env.TEST_MU_KEY = 'test-mu-dummy-key-12345';
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'shr-mu-'));
+  const prevSmart = process.env.SMART_ROUTER_LEDGER;
+  const prevAgyro = process.env.AGYRO_LEDGER;
+  const prevCd = process.env.AGYRO_COOLDOWNS;
+  try {
+    for (const [suffix, expectedStatus] of [['v1', 404], ['mu400/v1', 400]]) {
+      const r = await callRest({
+        route: { id: 'rest-mu', type: 'openai_chat', baseUrl: `http://127.0.0.1:${port}/${suffix}`, apiKeyEnv: 'TEST_MU_KEY', model: 'retired', timeoutMs: 5000 },
+        task: 'hi', cwd: ROOT, filePaths: [],
+      });
+      assert.equal(r.ok, false);
+      assert.equal(r.reasonType, 'limit');
+      assert.equal(r.limitKind, 'model_unavailable');
+      assert.match(r.reason, new RegExp(`HTTP ${expectedStatus}`));
+    }
+
+    process.env.SMART_ROUTER_LEDGER = path.join(tmp, 'usage-ledger.jsonl');
+    delete process.env.AGYRO_LEDGER;
+    delete process.env.AGYRO_COOLDOWNS;
+    const beforeMs = Date.now();
+    recordUsageEvent({
+      kind: 'delegate', routeId: 'rest-mu', engine: 'rest', model: 'retired', tier: 'routine',
+      status: 'error', reasonType: 'limit', limitKind: 'model_unavailable', durationMs: 25,
+    });
+    const cd = getRouteCooldown('rest-mu');
+    assert.equal(cd?.kind, 'model_unavailable');
+    assert.equal(cd.reason, 'Model unavailable / retired (HTTP 404)');
+    assert.ok(cd.untilMs >= beforeMs + 30 * 60 * 1000 - 500);
+    assert.ok(cd.untilMs <= Date.now() + 30 * 60 * 1000 + 500);
+    assert.ok(cd.remainingSec > 1700 && cd.remainingSec <= 1800);
+
+    const routine = selectRoutes(FIXTURE, { tier: 'routine', strictTier: true });
+    assert.ok(routine.length >= 2);
+    const blockedId = routine[0].id;
+    const afterCooldown = selectRoutes(FIXTURE, {
+      tier: 'routine', strictTier: true,
+      cooldowns: { [blockedId]: { kind: 'model_unavailable', untilMs: cd.untilMs, remainingSec: cd.remainingSec } },
+    });
+    assert.ok(!afterCooldown.some((r) => r.id === blockedId), 'model_unavailable must be hard-blocked when healthy routes exist');
+    assert.ok(afterCooldown.length >= 1);
+
+    const summary = readUsageSummary({ period: 'today' });
+    assert.equal(summary.totals.modelUnavailable, 1);
+    assert.match(formatUsageMarkdown(summary), /model_unavailable: 1/);
+    clearRouteCooldown('rest-mu');
+  } finally {
+    delete process.env.TEST_MU_KEY;
+    srv.close();
+    if (prevSmart === undefined) delete process.env.SMART_ROUTER_LEDGER; else process.env.SMART_ROUTER_LEDGER = prevSmart;
+    if (prevAgyro === undefined) delete process.env.AGYRO_LEDGER; else process.env.AGYRO_LEDGER = prevAgyro;
+    if (prevCd === undefined) delete process.env.AGYRO_COOLDOWNS; else process.env.AGYRO_COOLDOWNS = prevCd;
+    try { fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch { /* ignore */ }
+  }
+});
+
+test('Wave 2 P1-6/P1-7: cooldowns.json persisted atomically, reloaded/pruned on isolated path, ledger cache invalidates', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'shr-cd-persist-'));
+  const ledgerPath = path.join(tmp, 'usage-ledger.jsonl');
+  const cdPath = path.join(tmp, 'cooldowns.json');
+  const prevSmart = process.env.SMART_ROUTER_LEDGER;
+  const prevAgyro = process.env.AGYRO_LEDGER;
+  const prevCd = process.env.AGYRO_COOLDOWNS;
+  process.env.SMART_ROUTER_LEDGER = ledgerPath;
+  delete process.env.AGYRO_LEDGER;
+  delete process.env.AGYRO_COOLDOWNS;
+  try {
+    assert.equal(getCooldownsPath(), cdPath);
+    recordUsageEvent({
+      kind: 'delegate', routeId: 'r-persist', engine: 'perch', model: 'm', tier: 'routine',
+      status: 'error', reasonType: 'limit', limitKind: 'quota', durationMs: 100,
+    });
+    assert.equal(fs.existsSync(cdPath), true, 'cooldowns.json must be written next to ledger');
+    assert.equal(fs.existsSync(cdPath + '.tmp'), false, 'atomic tmp file must be renamed away');
+    const disk1 = JSON.parse(fs.readFileSync(cdPath, 'utf8'));
+    assert.equal(disk1['r-persist']?.kind, 'quota');
+    assert.equal(disk1['r-persist']?.reason, 'Quota / credits exhausted');
+    assert.ok(disk1['r-persist']?.untilMs > Date.now());
+    assert.ok(disk1['r-persist']?.untilMs <= Date.now() + 30 * 60 * 1000 + 1000);
+
+    const restored = reloadCooldownsForPath();
+    assert.equal(restored['r-persist']?.kind, 'quota', 'reload must read persisted cooldowns from disk');
+    assert.equal(getRouteCooldown('r-persist')?.kind, 'quota');
+
+    const future = Date.now() + 60_000;
+    fs.writeFileSync(cdPath, JSON.stringify({
+      'r-fresh': { kind: 'quota', untilMs: future, reason: 'fresh', updatedAt: new Date().toISOString() },
+      'r-expired': { kind: 'rate_limit', untilMs: Date.now() - 1000, reason: 'old', updatedAt: new Date().toISOString() },
+    }), 'utf8');
+    const reloaded = reloadCooldownsForPath();
+    assert.equal(reloaded['r-fresh']?.kind, 'quota');
+    assert.equal(reloaded['r-expired'], undefined, 'expired cooldown must be pruned on load');
+    assert.equal(getRouteCooldown('r-expired'), null);
+    assert.equal(getRouteCooldown('r-persist'), null, 'reload replaces in-memory state from disk');
+
+    assert.equal(clearRouteCooldown('r-fresh'), true);
+    const disk2 = JSON.parse(fs.readFileSync(cdPath, 'utf8'));
+    assert.equal(disk2['r-fresh'], undefined, 'clearRouteCooldown must persist deletion');
+    assert.equal(fs.existsSync(cdPath + '.tmp'), false);
+
+    recordUsageEvent({
+      kind: 'delegate', routeId: 'r-rate', engine: 'rest', model: 'm', tier: 'routine',
+      status: 'error', reasonType: 'limit', limitKind: 'rate_limit', durationMs: 10,
+      rateLimitHeaders: { 'retry-after': '30' },
+    });
+    assert.equal(JSON.parse(fs.readFileSync(cdPath, 'utf8'))['r-rate']?.kind, 'rate_limit');
+    assert.equal(clearAllCooldowns({ kind: 'rate_limit' }), 1);
+    assert.deepEqual(JSON.parse(fs.readFileSync(cdPath, 'utf8')), {}, 'clearAllCooldowns must persist empty map');
+
+    const entriesBefore = readLedgerEntries(ledgerPath);
+    assert.equal(entriesBefore.length, 2);
+    assert.equal(readUsageSummary({ period: 'all' }).totals.calls, 2);
+    recordUsageEvent({
+      kind: 'delegate', routeId: 'r-ok', engine: 'rest', model: 'm', tier: 'routine',
+      status: 'ok', durationMs: 5,
+    });
+    const entriesAfter = readLedgerEntries(ledgerPath);
+    assert.equal(entriesAfter.length, 3);
+    assert.equal(readUsageSummary({ period: 'all' }).totals.calls, 3);
+    assert.equal(readUsageSummary({ period: 'all' }).totals.calls, 3);
+  } finally {
+    if (prevSmart === undefined) delete process.env.SMART_ROUTER_LEDGER; else process.env.SMART_ROUTER_LEDGER = prevSmart;
+    if (prevAgyro === undefined) delete process.env.AGYRO_LEDGER; else process.env.AGYRO_LEDGER = prevAgyro;
+    if (prevCd === undefined) delete process.env.AGYRO_COOLDOWNS; else process.env.AGYRO_COOLDOWNS = prevCd;
+    try { fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch { /* ignore */ }
+  }
+});
+
+test('Wave 2 P1-9: supportedEfforts passthrough, incremental SSE checkpoints, 502 single retry', async () => {
+  const seenPayloads = [];
+  let retry502Count = 0;
+  const x = 'X'.repeat(2200);
+  const y = 'Y'.repeat(800);
+  const server = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', (c) => { body += c; });
+    req.on('end', () => {
+      seenPayloads.push(JSON.parse(body));
+      if ((req.url || '').includes('/retry502/')) {
+        retry502Count++;
+        if (retry502Count === 1) {
+          res.writeHead(502, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'bad gateway' }));
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+        res.end('data: {"choices":[{"delta":{"content":"RECOVERED"}}]}\n\ndata: [DONE]\n\n');
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      res.write(`data: {"choices":[{"delta":{"content":"${x}"}}]}\n\n`);
+      setTimeout(() => {
+        res.write(`data: {"choices":[{"delta":{"content":"${y.slice(0, 400)}`);
+      }, 20);
+      setTimeout(() => {
+        res.write(`${y.slice(400)}"}}]}\n\n`);
+        res.write('data: {"choices":[],"usage":{"prompt_tokens":15,"completion_tokens":25}}\n\n');
+        res.write('data: [DONE]\n\n');
+        res.end();
+      }, 50);
+    });
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const { port } = server.address();
+  process.env.TEST_W2_REST_KEY = 'test-w2-dummy-key-12345';
+  try {
+    const progress = [];
+    const r1 = await callRest({
+      route: {
+        id: 'rest-stream-effort', type: 'openai_chat', baseUrl: `http://127.0.0.1:${port}/v1`,
+        apiKeyEnv: 'TEST_W2_REST_KEY', model: 'm1', timeoutMs: 10000,
+        supportedEfforts: ['low', 'medium', 'high', 'max'],
+      },
+      task: 'hi', cwd: ROOT, filePaths: [], reasoningEffort: 'max',
+      onProgress: (ev) => progress.push(ev),
+    });
+    assert.equal(r1.ok, true, r1.reason);
+    assert.equal(seenPayloads[0].reasoning_effort, 'max', 'supportedEfforts must pass max directly');
+    assert.equal(r1.text.length, 3000);
+    assert.equal(r1.text, x + y);
+    assert.equal(r1.usage?.prompt_tokens, 15);
+    assert.equal(r1.usage?.completion_tokens, 25);
+    const cps = progress.filter((e) => e.type === 'checkpoint');
+    assert.ok(cps.length >= 1, 'expected at least one incremental checkpoint');
+    assert.equal(cps[0].chars, 2200, 'checkpoint must contain only the complete first line parsed so far');
+
+    const r2 = await callRest({
+      route: { id: 'rest-clamp', type: 'openai_chat', baseUrl: `http://127.0.0.1:${port}/v1`, apiKeyEnv: 'TEST_W2_REST_KEY', model: 'm1', timeoutMs: 10000 },
+      task: 'hi', cwd: ROOT, filePaths: [], reasoningEffort: 'max',
+    });
+    assert.equal(r2.ok, true, r2.reason);
+    assert.equal(seenPayloads[1].reasoning_effort, 'high', 'without supportedEfforts max still clamps to high');
+
+    const r3 = await callRest({
+      route: { id: 'rest-502', type: 'openai_chat', baseUrl: `http://127.0.0.1:${port}/retry502/v1`, apiKeyEnv: 'TEST_W2_REST_KEY', model: 'm1', timeoutMs: 10000 },
+      task: 'hi', cwd: ROOT, filePaths: [],
+    });
+    assert.equal(r3.ok, true, r3.reason);
+    assert.equal(r3.text, 'RECOVERED');
+    assert.equal(retry502Count, 2, '502 must be retried exactly once');
+  } finally {
+    delete process.env.TEST_W2_REST_KEY;
+    server.close();
+  }
+});
+
+test('Wave 3: computeAllMonthlyCosts covers gemini + meta + deepseek families from one ledger', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'shr-all-budgets-'));
+  const ledgerPath = path.join(tmp, 'ledger.jsonl');
+  try {
+    const now = Date.now();
+    const thisMonth = new Date(new Date(now).getFullYear(), new Date(now).getMonth(), 15).toISOString();
+    const entries = [
+      { ts: thisMonth, kind: 'delegate', routeId: 'dirac-gemini-4-helium', engine: 'dirac', model: 'gemini-4-helium', status: 'ok', inputTokens: 1000000, outputTokens: 0 },
+      { ts: thisMonth, kind: 'delegate', routeId: 'meta-muse-spark-1.3', engine: 'rest', model: 'muse-spark-1.3', status: 'ok', inputTokens: 1000000, outputTokens: 0 },
+      { ts: thisMonth, kind: 'delegate', routeId: 'rest-deepseek-v4.1-flash', engine: 'rest', model: 'deepseek-flash', status: 'ok', inputTokens: 1000000, outputTokens: 0 },
+    ];
+    fs.writeFileSync(ledgerPath, entries.map((e) => JSON.stringify(e)).join('\n') + '\n', 'utf8');
+
+    const all = computeAllMonthlyCosts(CFG, { ledgerPath, now });
+    assert.deepEqual(Object.keys(all).sort(), ['deepseek', 'gemini', 'meta']);
+
+    assert.equal(all.gemini.family, 'gemini');
+    assert.equal(all.gemini.calls, 1);
+    assert.ok(Math.abs(all.gemini.spentUsd - 1.5) < 0.01, `gemini ~$1.50, got ${all.gemini.spentUsd}`);
+    assert.equal(all.gemini.limitUsd, 10);
+
+    assert.equal(all.meta.family, 'meta');
+    assert.equal(all.meta.calls, 1);
+    assert.equal(all.meta.limitUsd, 0);
+    assert.ok(Math.abs(all.meta.spentUsd - 1.25) < 0.01, `meta ~$1.25, got ${all.meta.spentUsd}`);
+    assert.ok(Math.abs(all.meta.spentPln - 5) < 0.1);
+
+    assert.equal(all.deepseek.family, 'deepseek');
+    assert.equal(all.deepseek.calls, 1);
+    assert.equal(all.deepseek.limitUsd, 0);
+    assert.ok(Math.abs(all.deepseek.spentUsd - 0.14) < 0.005, `deepseek ~$0.14, got ${all.deepseek.spentUsd}`);
+  } finally {
+    try { fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch { /* ignore */ }
+  }
+});
+
+test('Wave 3: probeAcpHandshake freebuff resolves after initialize without session/new', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'shr-freebuff-probe-'));
+  try {
+    const marker = path.join(tmp, 'session-new-sent.txt');
+    const mock = path.join(tmp, 'mock-freebuff.mjs');
+    fs.writeFileSync(mock, [
+      "import fs from 'node:fs';",
+      "import readline from 'node:readline';",
+      'const rl = readline.createInterface({ input: process.stdin });',
+      "const send = (o) => process.stdout.write(JSON.stringify(o) + '\\n');",
+      "rl.on('line', (l) => {",
+      '  if (!l.trim()) return;',
+      '  const m = JSON.parse(l);',
+      "  if (m.method === 'initialize') return send({ jsonrpc: '2.0', id: m.id, result: { protocolVersion: 1 } });",
+      "  if (m.method === 'session/new') {",
+      "    fs.writeFileSync(process.env.FB_MARKER || 'marker.txt', 'sent');",
+      "    return send({ jsonrpc: '2.0', id: m.id, error: { code: -32000, message: 'session/new must not be called for freebuff probe' } });",
+      '  }',
+      '});',
+    ].join('\n'), 'utf8');
+
+    const res = await probeAcpHandshake({
+      engine: 'freebuff', nodePath: process.execPath, cliScript: mock, args: [],
+      extraEnv: { FB_MARKER: marker },
+    }, 10000, { id: 'acp-freebuff', model: 'deepseek-v4.1-flash-high' });
+    assert.equal(res.ok, true, res.detail);
+    assert.equal(res.detail, 'initialize OK (freebuff lightweight probe)');
+    assert.equal(fs.existsSync(marker), false, 'freebuff probe must not send session/new');
+  } finally {
+    try { fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch { /* ignore */ }
+  }
+});
+
+test('Wave 2 P1-7 server: pruneOldRuns deletes old YYYYMMDD-HHMMSS-*.md and preserves ledger/summary/cooldowns', async () => {
+  const { pruneOldRuns } = await import('../server.mjs');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'shr-prune-runs-'));
+  try {
+    const old = new Date(Date.now() - 30 * 24 * 3600 * 1000);
+    const now = new Date();
+    const write = (name, content, mtime) => {
+      const full = path.join(tmp, name);
+      fs.writeFileSync(full, content, 'utf8');
+      fs.utimesSync(full, mtime, mtime);
+      return full;
+    };
+    write('20000101-000000-old-run.md', '# old\n', old);
+    write('20261220-120000-recent-run.md', '# recent\n', now);
+    for (const keepName of ['usage-ledger.jsonl', 'usage-summary.json', 'cooldowns.json', 'notes.md']) {
+      write(keepName, 'keep\n', old);
+    }
+
+    const res1 = pruneOldRuns(tmp, { maxFiles: 50, maxAgeDays: 14 });
+    assert.deepEqual(res1.removed, ['20000101-000000-old-run.md']);
+    assert.equal(fs.existsSync(path.join(tmp, '20000101-000000-old-run.md')), false);
+    for (const keepName of ['20261220-120000-recent-run.md', 'usage-ledger.jsonl', 'usage-summary.json', 'cooldowns.json', 'notes.md']) {
+      assert.equal(fs.existsSync(path.join(tmp, keepName)), true, `${keepName} must be preserved`);
+    }
+
+    for (let i = 0; i < 4; i++) {
+      write(`2026122${i}-12000${i}-run${i}.md`, `# run ${i}\n`, new Date(now.getTime() + (i + 1) * 1000));
+    }
+    pruneOldRuns(tmp, { maxFiles: 3, maxAgeDays: 14 });
+    const remainingRunLogs = fs.readdirSync(tmp).filter((n) => /^\d{8}-\d{6}-.*\.md$/.test(n));
+    assert.equal(remainingRunLogs.length, 3, `maxFiles cap must keep 3 run logs, got ${remainingRunLogs.join(', ')}`);
+    for (const keepName of ['usage-ledger.jsonl', 'usage-summary.json', 'cooldowns.json', 'notes.md']) {
+      assert.equal(fs.existsSync(path.join(tmp, keepName)), true, `${keepName} must never be pruned`);
+    }
   } finally {
     try { fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch { /* ignore */ }
   }

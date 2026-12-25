@@ -1,16 +1,91 @@
 // Config + helpers for smart-hybrid-router (pure Node ESM, no deps).
 import fs from 'node:fs';
 import net from 'node:net';
+import os from 'node:os';
 import path from 'node:path';
 
 export function normalizeKey(str) {
   return String(str ?? '').toLowerCase().replace(/[\s\-._\/\\:]+/g, '');
 }
 
+function isPlainObject(v) {
+  return v !== null && typeof v === 'object' && !Array.isArray(v);
+}
+
+function mergeLocalOverlay(cfg, local) {
+  if (isPlainObject(local.acp)) cfg.acp = { ...(isPlainObject(cfg.acp) ? cfg.acp : {}), ...local.acp };
+  if (isPlainObject(local.acpEngines)) {
+    if (!isPlainObject(cfg.acpEngines)) cfg.acpEngines = {};
+    for (const [name, engineCfg] of Object.entries(local.acpEngines)) {
+      if (!isPlainObject(engineCfg)) continue;
+      cfg.acpEngines[name] = { ...(isPlainObject(cfg.acpEngines[name]) ? cfg.acpEngines[name] : {}), ...engineCfg };
+    }
+  }
+  if (isPlainObject(local.rest)) cfg.rest = { ...(isPlainObject(cfg.rest) ? cfg.rest : {}), ...local.rest };
+  if (isPlainObject(local.budgets)) {
+    if (!isPlainObject(cfg.budgets)) cfg.budgets = {};
+    for (const [family, familyCfg] of Object.entries(local.budgets)) {
+      if (!isPlainObject(familyCfg)) continue;
+      cfg.budgets[family] = { ...(isPlainObject(cfg.budgets[family]) ? cfg.budgets[family] : {}), ...familyCfg };
+    }
+  }
+  if (isPlainObject(local.tiers)) {
+    if (!isPlainObject(cfg.tiers)) cfg.tiers = {};
+    for (const [tierName, tierCfg] of Object.entries(local.tiers)) {
+      if (!isPlainObject(tierCfg)) continue;
+      cfg.tiers[tierName] = { ...(isPlainObject(cfg.tiers[tierName]) ? cfg.tiers[tierName] : {}), ...tierCfg };
+    }
+  }
+  if (Array.isArray(local.cascade)) {
+    if (!Array.isArray(cfg.cascade)) cfg.cascade = [];
+    for (const route of local.cascade) {
+      if (!isPlainObject(route)) continue;
+      const idx = route.id ? cfg.cascade.findIndex((r) => r && r.id === route.id) : -1;
+      if (idx >= 0) cfg.cascade[idx] = { ...cfg.cascade[idx], ...route };
+      else cfg.cascade.push(route);
+    }
+  }
+}
+
+const SKIP_INTERPOLATE_KEYS = new Set(['apiKeyEnv', 'passEnvMap']);
+
+function interpolateConfig(node, vars) {
+  if (typeof node === 'string') {
+    return node.replace(/\$\{(HOME|HERE|NODE)\}/g, (m, key) => vars[key] ?? m);
+  }
+  if (Array.isArray(node)) {
+    for (let i = 0; i < node.length; i++) node[i] = interpolateConfig(node[i], vars);
+    return node;
+  }
+  if (isPlainObject(node)) {
+    for (const key of Object.keys(node)) {
+      if (SKIP_INTERPOLATE_KEYS.has(key)) continue;
+      node[key] = interpolateConfig(node[key], vars);
+    }
+    return node;
+  }
+  return node;
+}
+
 export function loadConfig(configPath) {
-  const raw = fs.readFileSync(configPath, 'utf8').replace(/^\uFEFF/, '');
+  const absConfigPath = path.resolve(configPath);
+  const raw = fs.readFileSync(absConfigPath, 'utf8').replace(/^\uFEFF/, '');
   const cfg = JSON.parse(raw);
   if (!cfg || typeof cfg !== 'object') throw new Error('models.json: root must be an object');
+
+  const localPath = path.join(path.dirname(absConfigPath), 'models.local.json');
+  if (fs.existsSync(localPath)) {
+    const localRaw = fs.readFileSync(localPath, 'utf8').replace(/^\uFEFF/, '');
+    const local = JSON.parse(localRaw);
+    if (isPlainObject(local)) mergeLocalOverlay(cfg, local);
+  }
+
+  interpolateConfig(cfg, {
+    HOME: os.homedir(),
+    HERE: path.dirname(absConfigPath),
+    NODE: process.execPath,
+  });
+
   if (!cfg.acp || typeof cfg.acp !== 'object') throw new Error('models.json: missing "acp" section');
   if (!Array.isArray(cfg.cascade)) throw new Error('models.json: "cascade" must be an array');
   const ids = new Set();
@@ -90,7 +165,7 @@ function routeMatches(route, p) {
   return (route.tags || []).some((t) => normalizeKey(t) === p);
 }
 
-export const TIER_NAMES = ['neon', 'hydrogen', 'advanced', 'reviewer', 'coder', 'routine', 'multimodal'];
+export const TIER_NAMES = ['neon', 'helium', 'advanced', 'reviewer', 'coder', 'routine', 'multimodal'];
 
 export function routeFamily(route) {
   if (!route) return 'unknown';
@@ -100,14 +175,16 @@ export function routeFamily(route) {
   if (/\bglm\b|glm-/.test(hay)) return 'glm';
   if (/mistral/.test(hay)) return 'mistral';
   if (/longcat/.test(hay)) return 'longcat';
-  if (/muse|meta-ai|meta\//.test(hay)) return 'meta';
+  if (/mimo/.test(hay)) return 'mimo';
+  if (/iceman/.test(hay)) return 'iceman';
+  if (/muse|meta-ai|meta\/|ember/.test(hay)) return 'meta';
   if (/subq|savant/.test(hay)) return 'subq';
   if (/nemotron|nvidia/.test(hay)) return 'nvidia';
   if (/\bhy4\b/.test(hay)) return 'hy4';
   if (/tinsel/.test(hay)) return 'tinsel';
   if (/flint/.test(hay)) return 'flint';
   if (/laguna/.test(hay)) return 'laguna';
-  if (/promo-model|ember/.test(hay)) return 'perch-promo';
+  if (/promo-model/.test(hay)) return 'perch-promo';
   if (/roost/.test(hay)) return 'roost';
   if (/gemini/.test(hay)) return 'gemini';
   return normalizeKey(route.engine || route.id || 'other');
@@ -182,7 +259,9 @@ export function selectRoutes(cfg, {
   const p = normalizeKey(preferredModel);
   if (p) {
     const hit = routes.filter((r) => routeMatches(r, p));
-    routes = strict ? hit : [...hit, ...routes.filter((r) => !hit.includes(r))];
+    const exactId = hit.filter((r) => normalizeKey(r.id) === p);
+    const orderedHit = exactId.length ? [...exactId, ...hit.filter((r) => !exactId.includes(r))] : hit;
+    routes = strict ? orderedHit : [...orderedHit, ...routes.filter((r) => !hit.includes(r))];
   }
 
   if (cooldowns && typeof cooldowns === 'object' && Object.keys(cooldowns).length) {
@@ -192,7 +271,7 @@ export function selectRoutes(cfg, {
     for (const r of routes) {
       const cd = cooldowns[r.id];
       if (!cd) healthy.push(r);
-      else if (cd.kind === 'auth_expired' || cd.kind === 'quota') hardBlocked.push(r);
+      else if (cd.kind === 'auth_expired' || cd.kind === 'quota' || cd.kind === 'model_unavailable') hardBlocked.push(r);
       else softCooled.push(r);
     }
     // Prefer healthy first, then soft rate-limited; skip auth_expired/quota unless nothing else exists.
@@ -292,7 +371,7 @@ export function loadImages(imagePaths, cwd) {
 }
 
 // ---- Secret redaction -------------------------------------------------------
-// Canonical redaction implementation lives in ./redact.mjs (bundled standalone).
+// Canonical implementation lives in ~/.agents/scripts/redact.mjs (consolidated 2026-12-17).
 import { collectSecretValues, secretValuesForConfig, redactSecrets } from './redact.mjs';
 export { collectSecretValues, secretValuesForConfig, redactSecrets };
 
@@ -309,18 +388,19 @@ export const RATE_LIMIT_TEXT_PATTERNS = /\b(429|rate[\s_-]*limit(?:ed|ing)\b|rat
 export const QUOTA_PATTERNS = /\b(quota[\s_-]*(?:exceeded|exhausted|reached|depleted|used[\s_-]*up)|insufficient[\s_-]*(?:quota|credits?|balance)|out of credits?|credit[\s_-]*balance|billing[\s_-]*(?:limit|hard[\s_-]*limit)|usage[\s_-]*limit[\s_-]*(?:reached|exceeded)|(?:monthly|daily|weekly|plan)[\s_-]*(?:limit|quota)|(?:exceeded|exhausted|reached|depleted)[\s_-]*(?:your|the|my)?[\s_-]*(?:monthly|daily|weekly|plan)?[\s_-]*(?:quota|credits?|allowance)|payment required|402)\b/i;
 export const AUTH_EXPIRED_PATTERNS = /\b(not signed in|run [`'"]?perch login[`'"]?|session[\s_-]*expired|token[\s_-]*expired|authentication[\s_-]*(?:required|expired|failed)|invalid_grant|401\s+unauthorized)\b/i;
 export const CONTEXT_PATTERNS = /\b(context[\s_-]*(?:length|window)[\s_-]*(?:exceeded|limit)|maximum context|too many tokens|token[\s_-]*limit[\s_-]*exceeded)\b/i;
+export const MODEL_UNAVAILABLE_PATTERNS = /\b(model[\s_-]*not[\s_-]*found|unknown[\s_-]*model|no[\s_-]*provider[\s_-]*serves|is no longer available|weekend has ended)\b/i;
 export const LIMIT_PATTERNS = new RegExp(
-  [CONTEXT_PATTERNS.source, AUTH_EXPIRED_PATTERNS.source, QUOTA_PATTERNS.source, RATE_LIMIT_PATTERNS.source].join('|'),
+  [CONTEXT_PATTERNS.source, AUTH_EXPIRED_PATTERNS.source, QUOTA_PATTERNS.source, MODEL_UNAVAILABLE_PATTERNS.source, RATE_LIMIT_PATTERNS.source].join('|'),
   'i',
 );
 
 // Broad set used for stderr, HTTP bodies and error strings.
 export const LIMIT_TEXT_PATTERNS = new RegExp(
-  [CONTEXT_PATTERNS.source, AUTH_EXPIRED_PATTERNS.source, QUOTA_PATTERNS.source, RATE_LIMIT_TEXT_PATTERNS.source].join('|'),
+  [CONTEXT_PATTERNS.source, AUTH_EXPIRED_PATTERNS.source, QUOTA_PATTERNS.source, MODEL_UNAVAILABLE_PATTERNS.source, RATE_LIMIT_TEXT_PATTERNS.source].join('|'),
   'i',
 );
 
-// 'context_length' | 'auth_expired' | 'quota' | 'rate_limit' | null — most specific first.
+// 'context_length' | 'auth_expired' | 'quota' | 'model_unavailable' | 'rate_limit' | null — most specific first.
 // opts.strict: judge prose (an agent's answer) rather than a diagnostic channel.
 // In prose the phrase must *open* the message, after at most one short error
 // label: a provider echo is the whole message ("429 Too Many Requests"), while
@@ -330,6 +410,7 @@ const anchored = (re) => new RegExp('^(?:' + re.source + ')', re.flags.replace(/
 const CONTEXT_ANCHORED = anchored(CONTEXT_PATTERNS);
 const AUTH_ANCHORED = anchored(AUTH_EXPIRED_PATTERNS);
 const QUOTA_ANCHORED = anchored(QUOTA_PATTERNS);
+const MODEL_UNAVAILABLE_ANCHORED = anchored(MODEL_UNAVAILABLE_PATTERNS);
 const RATE_TEXT_ANCHORED = anchored(RATE_LIMIT_TEXT_PATTERNS);
 
 export function classifyLimit(text, opts = {}) {
@@ -339,6 +420,7 @@ export function classifyLimit(text, opts = {}) {
     if (CONTEXT_PATTERNS.test(t)) return 'context_length';
     if (AUTH_EXPIRED_PATTERNS.test(t)) return 'auth_expired';
     if (QUOTA_PATTERNS.test(t)) return 'quota';
+    if (MODEL_UNAVAILABLE_PATTERNS.test(t)) return 'model_unavailable';
     if (RATE_LIMIT_PATTERNS.test(t)) return 'rate_limit';
     return null;
   }
@@ -346,6 +428,7 @@ export function classifyLimit(text, opts = {}) {
   if (CONTEXT_ANCHORED.test(body)) return 'context_length';
   if (AUTH_ANCHORED.test(body)) return 'auth_expired';
   if (QUOTA_ANCHORED.test(body)) return 'quota';
+  if (MODEL_UNAVAILABLE_ANCHORED.test(body)) return 'model_unavailable';
   if (RATE_TEXT_ANCHORED.test(body)) return 'rate_limit';
   return null;
 }

@@ -1,20 +1,20 @@
 import { App, applyDocumentTheme, applyHostStyleVariables } from '@modelcontextprotocol/ext-apps';
 import { z } from 'zod';
 
-const app = new App({ name: 'Smart Hybrid Router', version: '2.0.0' }, {});
+const app = new App({ name: 'agyro', version: '2.3.0' }, {});
 const root = document.getElementById('root');
 
-const DEFAULT_TIERS = ['neon', 'hydrogen', 'advanced', 'reviewer', 'coder', 'routine', 'multimodal'];
+const DEFAULT_TIERS = ['neon', 'helium', 'advanced', 'reviewer', 'coder', 'routine', 'multimodal'];
 const TIER_LABELS = {
   neon: 'Gemini Neon (Dirac)',
-  hydrogen: 'Gemini Hydrogen (Dirac)',
+  helium: 'Gemini Helium (Dirac)',
   advanced: 'Advanced',
   reviewer: 'Reviewer (W2)',
   coder: 'Coder',
   routine: 'Routine',
   multimodal: 'Multimodal',
 };
-const ACP_ENGINES = ['commandcode', 'perch', 'vibe', 'opencode', 'freebuff'];
+const ACP_ENGINES = ['commandcode', 'perch', 'vibe', 'opencode', 'freebuff', 'dirac'];
 const getTierNames = (st) => {
   const keys = Object.keys(st?.tiers || {});
   return keys.length ? keys : DEFAULT_TIERS;
@@ -51,6 +51,9 @@ const FILTERS = [
   ['opencode', 'OpenCode', (r) => r.engine === 'opencode'],
   ['vibe', 'Vibe', (r) => r.engine === 'vibe'],
   ['perch', 'Perch', (r) => r.engine === 'perch'],
+  ['dirac', 'Dirac', (r) => r.engine === 'dirac'],
+  ['freebuff', 'Freebuff', (r) => r.engine === 'freebuff'],
+  ['commandcode', 'CommandCode', (r) => r.engine === 'commandcode'],
   ['free', ':free', (r) => r.tags.includes('free')],
   ['active', 'Aktywne', (r) => r.enabled],
 ];
@@ -119,7 +122,7 @@ function card(r, idx, total, tierName = null) {
     ? `<span class="pill ${r.keySet ? 'ok' : 'bad'}">${esc(r.apiKeyEnv)} ${r.keySet ? '✓' : 'BRAK'}</span>`
     : `<span class="pill info">${esc(r.engine || 'commandcode')} ACP</span>`;
   const local = r.localHealthCheck ? `<span class="pill ${r.localOnline ? 'ok' : 'bad'}">lokalnie: ${r.localOnline ? 'online' : 'offline'}</span>` : '';
-  const cdPill = cd ? `<span class="pill ${cd.kind === 'auth_expired' ? 'bad' : 'warn'}" title="${esc(cd.reason)}">${esc(cd.kind)}${cd.remainingSec != null ? ` ${cd.remainingSec}s` : ''}</span>` : '';
+  const cdPill = cd ? `<span class="pill ${cd.kind === 'auth_expired' || cd.kind === 'model_unavailable' ? 'bad' : 'warn'}" title="${esc(cd.reason)}">${esc(cd.kind)}${cd.remainingSec != null ? ` ${cd.remainingSec}s` : ''}</span>` : '';
   const stealthPill = (r.tags || []).includes('stealth') ? '<span class="pill warn" title="Pomijany przy confidential_only:true">stealth</span>' : '';
   const test = t ? `<span class="pill ${t.ok ? 'ok' : 'bad'}" title="${esc(t.detail)}">${t.ok ? '✓' : '✗'} ${t.latencyMs} ms</span>` : '';
   const pinned = S.pinned === r.id ? '<span class="pill info">przypięty</span>' : '';
@@ -233,24 +236,30 @@ function usageView() {
     }).join('');
     balHtml = `<div class="recent"><strong>Oficjalne salda i statystyki zewnętrzne</strong>${items}</div>`;
   }
-  // Gemini Tier 1 budget card
-  const geminiBudget = S.state?.budgets?.gemini;
+  // Gemini Tier 1 budget card + monitor-only family costs
+  const budgets = S.state?.budgets || {};
+  const geminiBudget = budgets.gemini;
   let geminiHtml = '';
   if (geminiBudget) {
     const { spentUsd, spentPln, limitUsd = 10.0, limitPln = 40.0, pct = 0, hasEstimatedEntries } = geminiBudget;
     const progressPct = Math.min(Math.max(pct, 0), 100);
-    const warningCls = progressPct >= 80 ? 'warn' : '';
-    const dangerCls = progressPct >= 100 ? 'bad' : '';
     const badgeHtml = hasEstimatedEntries ? '<span class="pill info">szacunek</span>' : '';
     const progressBar = `<div style="width: 100%; height: 8px; background: var(--color-border-primary, #d0d0d0); border-radius: 4px; overflow: hidden;">
-      <div style="width: ${progressPct}%; height: 100%; background: ${progressPct >= 100 ? '#c62828' : progressPct >= 80 ? '#b26a00' : '#1a7f37'}; transition: width .3s;"></div>
+      <div style="width: ${progressPct.toFixed(1)}%; height: 100%; background: ${progressPct >= 100 ? '#c62828' : progressPct >= 80 ? '#b26a00' : '#1a7f37'}; transition: width .3s;"></div>
     </div>`;
     geminiHtml = `<div class="recent" style="margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--color-border-primary, #d0d0d0);">
       <strong>Gemini Tier 1</strong> ${progressBar}
       <div style="margin-top: 4px; font-size: 12px;">
-        $${spentUsd.toFixed(2)} / $${limitUsd.toFixed(2)} (~${spentPln.toFixed(1)} zł / 40 zł, ${progressPct}%) ${badgeHtml}
+        $${spentUsd.toFixed(2)} / $${limitUsd.toFixed(2)} (~${spentPln.toFixed(1)} zł / ${limitPln.toFixed(0)} zł, ${progressPct.toFixed(1)}%) ${badgeHtml}
       </div>
     </div>`;
+  }
+  const otherBudgetLines = Object.entries(budgets)
+    .filter(([fam, b]) => fam !== 'gemini' && b && b.calls > 0)
+    .map(([fam, b]) => `<div style="margin-top: 4px; font-size: 12px;"><strong>${esc(fam)}</strong> $${Number(b.spentUsd || 0).toFixed(2)} (~${Number(b.spentPln || 0).toFixed(1)} zł) · ${b.calls} wywołań</div>`)
+    .join('');
+  if (otherBudgetLines) {
+    geminiHtml += `<div class="recent" style="margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--color-border-primary, #d0d0d0);"><strong>Koszty rodzin modeli</strong>${otherBudgetLines}</div>`;
   }
   return bar + kpis + rows + balHtml + geminiHtml;
 }
@@ -289,8 +298,12 @@ function render() {
 
   const tierNames = getTierNames(st);
   const authExpiredIds = Object.entries(st.cooldowns || {}).filter(([, c]) => c?.kind === 'auth_expired').map(([id]) => id);
+  const modelUnavailableIds = Object.entries(st.cooldowns || {}).filter(([, c]) => c?.kind === 'model_unavailable').map(([id]) => id);
   const authBanner = authExpiredIds.length
     ? `<div class="active-banner"><span class="pill bad">auth_expired</span><strong>Wygasła sesja auth dla:</strong> ${esc(authExpiredIds.join(', '))} — uruchom raz CLI (np. <code>perch</code> lub <code>perch login</code>).<span class="sp"></span><button data-act="clear_auth_cooldown" ${d}>↻ Odblokuj po zalogowaniu</button></div>`
+    : '';
+  const modelBanner = modelUnavailableIds.length
+    ? `<div class="active-banner"><span class="pill bad">model_unavailable</span><strong>Model niedostępny/wycofany dla:</strong> ${esc(modelUnavailableIds.join(', '))}<span class="sp"></span><button data-act="clear_model_cooldown" ${d}>↻ Odblokuj model_unavailable</button></div>`
     : '';
 
   const tabsHtml = `<div class="tabs">
@@ -314,7 +327,7 @@ function render() {
 
   root.innerHTML = `
     <div class="top">
-      <h1>Smart Hybrid Router</h1>
+      <h1>agyro</h1>
       ${enginePills}
       <span class="pill">Włączone ${enabled}/${st.routes.length}</span>
       ${savedPill}
@@ -322,10 +335,11 @@ function render() {
       <span class="sp"></span>
       ${permSel}
       <button data-act="refresh" ${d}>↻ Odśwież</button>
+      <button data-act="test_active" ${d}>⚡ Testuj aktywne</button>
       <button data-act="toggleadd" ${d}>+ Dodaj</button>
       <button data-act="openfile">Otwórz models.json</button>
     </div>
-    ${authBanner}
+    ${authBanner}${modelBanner}
     ${activeBanner(st.activeTasks)}
     ${recentSection(st.recentRuns)}
     ${S.adding ? formHtml() : ''}
@@ -343,6 +357,7 @@ async function act(args, silent = false) {
     const sc = r.structuredContent;
     if (sc?.routes) S.state = sc;
     if (sc?.testResult) S.tests[sc.testResult.id] = sc.testResult;
+    if (sc?.testResults) Object.assign(S.tests, sc.testResults);
     if (sc?.usageReport) S.usageReport = sc.usageReport;
     if (sc?.externalBalances) S.externalBalances = sc.externalBalances;
     if (!silent) {
@@ -432,7 +447,10 @@ root.addEventListener('click', async (e) => {
       return act({ action: 'get_usage', period: S.usagePeriod, refreshBalances: true });
     case 'clear_auth_cooldown':
       return act({ action: 'clear_cooldown', kind: 'auth_expired' });
+    case 'clear_model_cooldown':
+      return act({ action: 'clear_cooldown', kind: 'model_unavailable' });
     case 'test': return act({ action: 'test_route', id });
+    case 'test_active': return act({ action: 'test_active' });
     case 'pin': return setPin(id);
     case 'unpin': return setPin(null);
     case 'del': S.confirm = id; return render();

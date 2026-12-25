@@ -99,9 +99,9 @@ Without the CLI, place the folder by hand and reload the Antigravity window:
 - every workspace: `~/.gemini/config/plugins/freebuff-bridge/`
 - one workspace: `<project>/.agents/plugins/freebuff-bridge/`
 
-## Relationship to smart-hybrid-router
+## Relationship to agyro
 
-`smart-hybrid-router` routes from a fixed list of `acp` / `openai_chat` routes in
+`agyro` routes from a fixed list of `acp` / `openai_chat` routes in
 `models.json`; it does not discover MCP tools, so Freebuff will never appear
 there as a route. The two coexist: the router keeps its delegation cascade, and
 Freebuff is a separate tool. No file belonging to the router is modified.

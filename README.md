@@ -2,6 +2,14 @@
 
 **ToS-compliant MCP model router, deterministic safety guardrails, secret-free HTTP bridge, and reusable custom harness kit for Google Antigravity.**
 
+## What's New in v2.3
+
+- **Portable config:** `${HERE}`, `${HOME}`, `${NODE}` interpolation in `models.json` and an optional `models.local.json` overlay.
+- **Cooldowns & housekeeping:** `model_unavailable` cooldown (HTTP 404 / retired models), persistent `cooldowns.json`, ledger cache, and `pruneOldRuns` cleanup of old run logs.
+- **Resilient REST streaming:** incremental SSE checkpoints, `AbortController` timeout/cancel, one 502/503 retry, and `supportedEfforts` passthrough.
+- **Budgets:** multi-provider monthly USD/PLN cost estimates for Gemini, Meta, and DeepSeek families.
+- **Tooling & engines:** `test_active` (parallel probe of enabled routes), lightweight Freebuff handshake probe, and Dirac Gemini 4 Helium Tier 1.
+
 ## What's Inside
 
 ```text

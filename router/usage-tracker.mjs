@@ -14,13 +14,82 @@ const execFileAsync = promisify(execFile);
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const RUNS_DIR = path.join(HERE, 'runs');
 const DEFAULT_LEDGER_PATH = path.join(RUNS_DIR, 'usage-ledger.jsonl');
-const getLedgerPath = () => process.env.SMART_ROUTER_LEDGER || DEFAULT_LEDGER_PATH;
+const getLedgerPath = () => process.env.AGYRO_LEDGER || process.env.SMART_ROUTER_LEDGER || DEFAULT_LEDGER_PATH;
+export function getCooldownsPath() {
+  return process.env.AGYRO_COOLDOWNS || path.join(path.dirname(getLedgerPath()), 'cooldowns.json');
+}
 const SUMMARY_PATH = path.join(RUNS_DIR, 'usage-summary.json');
 const BALANCE_CACHE_TTL_MS = 5 * 60 * 1000;
 
 const cooldowns = new Map(); // routeId -> { untilMs, kind, reason, updatedAt }
+let activeCooldownsPath = null;
+let lastEnvCooldownsPath = null;
+let ledgerCache = { path: null, mtimeMs: -1, size: -1, entries: [] };
 let balanceCache = { fetchedAt: 0, data: null };
 let inFlightBalancePromise = null;
+
+function readCooldownsFile(p) {
+  const map = new Map();
+  let raw;
+  try { raw = fs.readFileSync(p, 'utf8'); } catch { return map; }
+  let parsed;
+  try { parsed = JSON.parse(raw); } catch { return map; }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return map;
+  const now = Date.now();
+  for (const [id, c] of Object.entries(parsed)) {
+    if (!c || typeof c !== 'object') continue;
+    if (c.untilMs && now > c.untilMs) continue;
+    map.set(id, c);
+  }
+  return map;
+}
+
+function loadCooldownsFromPath(p) {
+  cooldowns.clear();
+  for (const [id, c] of readCooldownsFile(p)) cooldowns.set(id, c);
+  activeCooldownsPath = p;
+}
+
+function persistCooldowns(p = activeCooldownsPath || getCooldownsPath()) {
+  try {
+    const now = Date.now();
+    const out = {};
+    for (const [id, c] of cooldowns) {
+      if (c.untilMs && now > c.untilMs) continue;
+      out[id] = c;
+    }
+    fs.mkdirSync(path.dirname(p), { recursive: true });
+    const tmp = p + '.tmp';
+    fs.writeFileSync(tmp, JSON.stringify(out, null, 2) + '\n', 'utf8');
+    fs.renameSync(tmp, p);
+  } catch { /* non-fatal */ }
+}
+
+function syncCooldownsForEnv() {
+  const envPath = getCooldownsPath();
+  if (activeCooldownsPath === null || lastEnvCooldownsPath !== envPath) {
+    loadCooldownsFromPath(envPath);
+    lastEnvCooldownsPath = envPath;
+  }
+}
+
+function ensureCooldownsPathLoaded(p) {
+  if (activeCooldownsPath !== p) loadCooldownsFromPath(p);
+  lastEnvCooldownsPath = getCooldownsPath();
+}
+
+function cooldownsPathForLedger(ledgerPath) {
+  if (process.env.AGYRO_COOLDOWNS) return process.env.AGYRO_COOLDOWNS;
+  const envLedger = process.env.AGYRO_LEDGER || process.env.SMART_ROUTER_LEDGER;
+  if (envLedger) return path.join(path.dirname(envLedger), 'cooldowns.json');
+  return path.join(path.dirname(ledgerPath || getLedgerPath()), 'cooldowns.json');
+}
+
+export function reloadCooldownsForPath(cooldownsPath = getCooldownsPath()) {
+  loadCooldownsFromPath(cooldownsPath);
+  lastEnvCooldownsPath = getCooldownsPath();
+  return getAllCooldowns();
+}
 
 export function estimateTokens(text) {
   const s = String(text || '');
@@ -28,10 +97,12 @@ export function estimateTokens(text) {
 }
 
 export function getRouteCooldown(routeId) {
+  syncCooldownsForEnv();
   const c = cooldowns.get(routeId);
   if (!c) return null;
   if (c.kind !== 'auth_expired' && c.untilMs && Date.now() > c.untilMs) {
     cooldowns.delete(routeId);
+    persistCooldowns();
     return null;
   }
   return {
@@ -41,10 +112,14 @@ export function getRouteCooldown(routeId) {
 }
 
 export function clearRouteCooldown(routeId) {
-  return cooldowns.delete(routeId);
+  syncCooldownsForEnv();
+  const deleted = cooldowns.delete(routeId);
+  if (deleted) persistCooldowns();
+  return deleted;
 }
 
 export function clearAllCooldowns({ kind = null } = {}) {
+  syncCooldownsForEnv();
   let cleared = 0;
   for (const [id, c] of [...cooldowns.entries()]) {
     if (!kind || c.kind === kind) {
@@ -52,10 +127,12 @@ export function clearAllCooldowns({ kind = null } = {}) {
       cleared++;
     }
   }
+  if (cleared) persistCooldowns();
   return cleared;
 }
 
 export function getAllCooldowns() {
+  syncCooldownsForEnv();
   const out = {};
   for (const id of [...cooldowns.keys()]) {
     const c = getRouteCooldown(id);
@@ -86,9 +163,13 @@ export function recordUsageEvent(ev = {}, { ledgerPath = getLedgerPath(), skipCo
     rateLimitHeaders: ev.rateLimitHeaders || null,
   };
 
+  let cdPath = null;
+  let cdMutated = false;
   if (!skipCooldown && entry.routeId && entry.routeId !== 'unknown') {
+    cdPath = cooldownsPathForLedger(ledgerPath);
+    ensureCooldownsPathLoaded(cdPath);
     if (entry.status === 'ok') {
-      cooldowns.delete(entry.routeId);
+      if (cooldowns.delete(entry.routeId)) cdMutated = true;
     } else if (entry.limitKind === 'rate_limit') {
       const retrySec = Number(entry.rateLimitHeaders?.['retry-after']) || 60;
       cooldowns.set(entry.routeId, {
@@ -97,6 +178,7 @@ export function recordUsageEvent(ev = {}, { ledgerPath = getLedgerPath(), skipCo
         reason: 'HTTP 429 / rate limit',
         updatedAt: entry.ts,
       });
+      cdMutated = true;
     } else if (entry.limitKind === 'quota') {
       cooldowns.set(entry.routeId, {
         kind: 'quota',
@@ -104,6 +186,7 @@ export function recordUsageEvent(ev = {}, { ledgerPath = getLedgerPath(), skipCo
         reason: 'Quota / credits exhausted',
         updatedAt: entry.ts,
       });
+      cdMutated = true;
     } else if (entry.limitKind === 'auth_expired') {
       cooldowns.set(entry.routeId, {
         kind: 'auth_expired',
@@ -111,8 +194,18 @@ export function recordUsageEvent(ev = {}, { ledgerPath = getLedgerPath(), skipCo
         reason: 'Session token expired — refresh login',
         updatedAt: entry.ts,
       });
+      cdMutated = true;
+    } else if (entry.limitKind === 'model_unavailable') {
+      cooldowns.set(entry.routeId, {
+        kind: 'model_unavailable',
+        untilMs: now + 30 * 60 * 1000,
+        reason: 'Model unavailable / retired (HTTP 404)',
+        updatedAt: entry.ts,
+      });
+      cdMutated = true;
     }
   }
+  if (cdMutated) persistCooldowns(cdPath);
 
   try {
     fs.mkdirSync(path.dirname(ledgerPath), { recursive: true });
@@ -142,6 +235,7 @@ function emptyBucket(extra = {}) {
     rateLimits: 0,
     quotas: 0,
     authExpired: 0,
+    modelUnavailable: 0,
     inputTokens: 0,
     outputTokens: 0,
     reasoningTokens: 0,
@@ -159,6 +253,7 @@ function fold(bucket, ev) {
   if (ev.limitKind === 'rate_limit') bucket.rateLimits++;
   if (ev.limitKind === 'quota') bucket.quotas++;
   if (ev.limitKind === 'auth_expired') bucket.authExpired++;
+  if (ev.limitKind === 'model_unavailable') bucket.modelUnavailable++;
   bucket.inputTokens += Number(ev.inputTokens) || 0;
   bucket.outputTokens += Number(ev.outputTokens) || 0;
   bucket.reasoningTokens += Number(ev.reasoningTokens) || 0;
@@ -173,6 +268,24 @@ function finalize(bucket) {
   return bucket;
 }
 
+export function readLedgerEntries(ledgerPath = getLedgerPath()) {
+  let stat;
+  try { stat = fs.statSync(ledgerPath); } catch { return []; }
+  if (ledgerCache.path === ledgerPath && ledgerCache.mtimeMs === stat.mtimeMs && ledgerCache.size === stat.size) {
+    return ledgerCache.entries;
+  }
+  let raw;
+  try { raw = fs.readFileSync(ledgerPath, 'utf8'); } catch { return []; }
+  const entries = [];
+  for (const line of raw.split(/\r?\n/)) {
+    const t = line.trim();
+    if (!t) continue;
+    try { entries.push(JSON.parse(t)); } catch { continue; }
+  }
+  ledgerCache = { path: ledgerPath, mtimeMs: stat.mtimeMs, size: stat.size, entries };
+  return entries;
+}
+
 export function readUsageSummary({ period = '7d', ledgerPath = getLedgerPath() } = {}) {
   const cutoff = periodCutoffMs(period);
   const totals = emptyBucket();
@@ -180,30 +293,23 @@ export function readUsageSummary({ period = '7d', ledgerPath = getLedgerPath() }
   const harnessMap = new Map();
   const tierMap = new Map();
 
-  if (fs.existsSync(ledgerPath)) {
-    const raw = fs.readFileSync(ledgerPath, 'utf8');
-    for (const line of raw.split(/\r?\n/)) {
-      const t = line.trim();
-      if (!t) continue;
-      let ev;
-      try { ev = JSON.parse(t); } catch { continue; }
-      const tsMs = Date.parse(ev.ts || '');
-      if (cutoff && (!Number.isFinite(tsMs) || tsMs < cutoff)) continue;
+  for (const ev of readLedgerEntries(ledgerPath)) {
+    const tsMs = Date.parse(ev.ts || '');
+    if (cutoff && (!Number.isFinite(tsMs) || tsMs < cutoff)) continue;
 
-      fold(totals, ev);
+    fold(totals, ev);
 
-      const rk = ev.routeId || 'unknown';
-      if (!routeMap.has(rk)) routeMap.set(rk, emptyBucket({ routeId: rk, engine: ev.engine || 'unknown', model: ev.model || 'unknown' }));
-      fold(routeMap.get(rk), ev);
+    const rk = ev.routeId || 'unknown';
+    if (!routeMap.has(rk)) routeMap.set(rk, emptyBucket({ routeId: rk, engine: ev.engine || 'unknown', model: ev.model || 'unknown' }));
+    fold(routeMap.get(rk), ev);
 
-      const hk = ev.engine || 'unknown';
-      if (!harnessMap.has(hk)) harnessMap.set(hk, emptyBucket({ engine: hk }));
-      fold(harnessMap.get(hk), ev);
+    const hk = ev.engine || 'unknown';
+    if (!harnessMap.has(hk)) harnessMap.set(hk, emptyBucket({ engine: hk }));
+    fold(harnessMap.get(hk), ev);
 
-      const tk = ev.tier || 'default';
-      if (!tierMap.has(tk)) tierMap.set(tk, emptyBucket({ tier: tk }));
-      fold(tierMap.get(tk), ev);
-    }
+    const tk = ev.tier || 'default';
+    if (!tierMap.has(tk)) tierMap.set(tk, emptyBucket({ tier: tk }));
+    fold(tierMap.get(tk), ev);
   }
 
   const byRoute = [...routeMap.values()]
@@ -412,28 +518,21 @@ export function computeMonthlyBudgetStatus(cfg, { family = 'gemini', ledgerPath 
   let calls = 0;
   let spentUsd = 0;
   let hasEstimatedEntries = false;
-  if (fs.existsSync(ledgerPath)) {
-    const raw = fs.readFileSync(ledgerPath, 'utf8');
-    for (const line of raw.split(/\r?\n/)) {
-      const t = line.trim();
-      if (!t) continue;
-      let ev;
-      try { ev = JSON.parse(t); } catch { continue; }
-      const tsMs = Date.parse(ev.ts || '');
-      if (!Number.isFinite(tsMs) || tsMs < monthStart || tsMs >= monthEnd) continue;
-      if (!belongs(ev)) continue;
-      calls++;
-      if (ev.tokensEstimated) hasEstimatedEntries = true;
-      const price = pricing[ev.model] || def;
-      const inputTokens = Number(ev.inputTokens) || 0;
-      const cachedTokens = Math.min(Number(ev.cachedTokens) || 0, inputTokens);
-      const nonCachedInput = Math.max(0, inputTokens - cachedTokens);
-      const outputTokens = Number(ev.outputTokens) || 0;
-      const reasoningTokens = Number(ev.reasoningTokens) || 0;
-      spentUsd += (nonCachedInput * (Number(price.input) || 0)
-        + cachedTokens * (Number(price.cached) || 0)
-        + (outputTokens + reasoningTokens) * (Number(price.output) || 0)) / 1_000_000;
-    }
+  for (const ev of readLedgerEntries(ledgerPath)) {
+    const tsMs = Date.parse(ev.ts || '');
+    if (!Number.isFinite(tsMs) || tsMs < monthStart || tsMs >= monthEnd) continue;
+    if (!belongs(ev)) continue;
+    calls++;
+    if (ev.tokensEstimated) hasEstimatedEntries = true;
+    const price = pricing[ev.model] || def;
+    const inputTokens = Number(ev.inputTokens) || 0;
+    const cachedTokens = Math.min(Number(ev.cachedTokens) || 0, inputTokens);
+    const nonCachedInput = Math.max(0, inputTokens - cachedTokens);
+    const outputTokens = Number(ev.outputTokens) || 0;
+    const reasoningTokens = Number(ev.reasoningTokens) || 0;
+    spentUsd += (nonCachedInput * (Number(price.input) || 0)
+      + cachedTokens * (Number(price.cached) || 0)
+      + (outputTokens + reasoningTokens) * (Number(price.output) || 0)) / 1_000_000;
   }
 
   const pct = limitUsd > 0 ? (spentUsd / limitUsd) * 100 : 0;
@@ -452,11 +551,20 @@ export function computeMonthlyBudgetStatus(cfg, { family = 'gemini', ledgerPath 
   };
 }
 
+export function computeAllMonthlyCosts(cfg, opts = {}) {
+  const families = Object.keys(cfg?.budgets || { gemini: {} });
+  const out = {};
+  for (const family of families) {
+    out[family] = computeMonthlyBudgetStatus(cfg, { ...opts, family });
+  }
+  return out;
+}
+
 export function formatUsageMarkdown(summary, balances = null, budgets = null) {
   const t = summary.totals;
   const lines = [
-    `### Smart Hybrid Router — Zużycie i Limity (${summary.period})`,
-    `- Wywołania: **${t.calls}** (OK: ${t.ok}, błędy: ${t.errors}, rate-limit: ${t.rateLimits}, quota: ${t.quotas}, auth_expired: ${t.authExpired})`,
+    `### agyro — Zużycie i Limity (${summary.period})`,
+    `- Wywołania: **${t.calls}** (OK: ${t.ok}, błędy: ${t.errors}, rate-limit: ${t.rateLimits}, quota: ${t.quotas}, auth_expired: ${t.authExpired}, model_unavailable: ${t.modelUnavailable})`,
     `- Tokeny (router): in **${t.inputTokens.toLocaleString()}** · out **${t.outputTokens.toLocaleString()}**${t.reasoningTokens ? ` · reasoning ${t.reasoningTokens.toLocaleString()}` : ''}`,
     `- Zaoszczędzone tury AGY (mikro-pętla / Bugbot W1+W2 / pamięć): **${t.savedAgyTurns}**`,
     '',
@@ -466,7 +574,7 @@ export function formatUsageMarkdown(summary, balances = null, budgets = null) {
     lines.push('#### Per trasa', '| Trasa | Silnik | Wywołania | OK% | Limity | Śr. czas | Cooldown |', '|---|---|---|---|---|---|---|');
     for (const r of summary.byRoute.slice(0, 15)) {
       const pct = r.calls ? Math.round((r.ok / r.calls) * 100) + '%' : '—';
-      const lim = [r.rateLimits && `429:${r.rateLimits}`, r.quotas && `quota:${r.quotas}`, r.authExpired && `auth:${r.authExpired}`].filter(Boolean).join(' ') || '—';
+      const lim = [r.rateLimits && `429:${r.rateLimits}`, r.quotas && `quota:${r.quotas}`, r.authExpired && `auth:${r.authExpired}`, r.modelUnavailable && `model_unavailable:${r.modelUnavailable}`].filter(Boolean).join(' ') || '—';
       const cd = r.cooldown ? `${r.cooldown.kind}${r.cooldown.remainingSec != null ? ` (${r.cooldown.remainingSec}s)` : ''}` : 'OK';
       lines.push(`| ${r.routeId} | ${r.engine} | ${r.calls} | ${pct} | ${lim} | ${(r.avgDurationMs / 1000).toFixed(1)}s | ${cd} |`);
     }
@@ -498,13 +606,28 @@ export function formatUsageMarkdown(summary, balances = null, budgets = null) {
   }
 
   const gem = budgets?.gemini;
-  if (gem) {
+  const gemLimitUsd = Number(gem?.limitUsd) || 0;
+  if (gem && gemLimitUsd > 0) {
     const pctTxt = Number.isFinite(gem.pct) ? gem.pct.toFixed(1) + '%' : '?%';
     const state = gem.blocked ? '⛔ miękka blokada aktywna (trasy Gemini pomijane)' : (gem.warn ? '⚠️ próg ostrzeżenia przekroczony' : 'OK');
     lines.push('', '#### Szacowany budżet miesięczny (Gemini Tier 1)',
       `- Miesiąc: **${gem.monthKey}** · wywołania: **${gem.calls}** · stan: ${state}`,
       `- Wydano (szacunek lokalny): **$${Number(gem.spentUsd || 0).toFixed(2)} / $${Number(gem.limitUsd || 0).toFixed(2)}** (~${Number(gem.spentPln || 0).toFixed(2)} zł / ${Number(gem.limitPln || 0).toFixed(2)} zł) · **${pctTxt}**`,
       `- (szacunek lokalny — dokładne saldo sprawdzaj w Google AI Studio / Cloud Billing)${gem.hasEstimatedEntries ? ' · część wpisów z estymowanymi tokenami' : ''}`);
+  }
+
+  const otherBudgets = Object.entries(budgets || {})
+    .filter(([fam, b]) => b && !(fam === 'gemini' && gemLimitUsd > 0))
+    .filter(([, b]) => (Number(b.calls) || 0) > 0 || (Number(b.limitUsd) || 0) > 0);
+  if (otherBudgets.length) {
+    lines.push('', '#### Koszty rodzin modeli (szacunek lokalny)');
+    for (const [fam, b] of otherBudgets) {
+      const lim = Number(b.limitUsd) || 0;
+      const usd = `$${Number(b.spentUsd || 0).toFixed(2)}${lim > 0 ? ` / $${lim.toFixed(2)}` : ''}`;
+      const pln = `~${Number(b.spentPln || 0).toFixed(2)} zł${lim > 0 ? ` / ${Number(b.limitPln || 0).toFixed(2)} zł` : ''}`;
+      const pct = lim > 0 && Number.isFinite(b.pct) ? ` · ${b.pct.toFixed(1)}%` : '';
+      lines.push(`- **${fam}**: ${usd} (${pln}) · wywołania: **${Number(b.calls) || 0}**${pct}`);
+    }
   }
   return lines.join('\n');
 }

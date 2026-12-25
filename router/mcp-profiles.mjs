@@ -3,8 +3,9 @@ import os from 'node:os';
 import path from 'node:path';
 
 export const MCP_PROFILES = ['auto', 'none', 'core', 'lsp', 'rich', 'research', 'creative', 'rust', 'go'];
-export const DEFAULT_MCP_CANONICAL_PATH = process.env.SMART_ROUTER_MCP_CANONICAL || path.join(os.homedir(), '.agents', 'mcp.canonical.json');
-export const ROUTER_MCP_NAME = 'smart-hybrid-router';
+export const DEFAULT_MCP_CANONICAL_PATH = process.env.AGYRO_MCP_CANONICAL || process.env.SMART_ROUTER_MCP_CANONICAL || path.join(os.homedir(), '.agents', 'mcp.canonical.json');
+export const ROUTER_MCP_NAME = 'agyro';
+export const ROUTER_MCP_NAMES = new Set(['agyro', 'smart-hybrid-router']);
 
 const CREATIVE_EXT_RE = /\.(png|jpe?g|webp|gif|bmp|tiff?|avif|ico|svg|psd|ai|eps|fig|sketch|xcf|mp4|mov|mkv|webm|avi|wav|mp3|flac|ogg|aac|m4a|lottie|pdf|pptx?|docx?|xlsx?|eml|msg|stl|glb|gltf|step|stp|3mf|obj|blend|fbx|dae|exr|hdr|sbsar)$/i;
 
@@ -58,7 +59,7 @@ function resolveProfileList(canonical, profileName, engineName) {
   const out = [];
   for (const rawName of listed) {
     const name = String(rawName || '');
-    if (!name || name.toLowerCase() === ROUTER_MCP_NAME) continue;
+    if (!name || ROUTER_MCP_NAMES.has(name.toLowerCase())) continue;
     // OpenCode has native LSP (lsp: true), so serena would only duplicate it.
     if (name === 'serena' && String(engineName).toLowerCase() === 'opencode') continue;
     const server = registry[name];
@@ -73,7 +74,7 @@ function dedupeServers(list) {
   const out = [];
   for (const srv of list) {
     const key = String(srv?.name || '').toLowerCase();
-    if (!key || key === ROUTER_MCP_NAME || seen.has(key)) continue;
+    if (!key || ROUTER_MCP_NAMES.has(key) || seen.has(key)) continue;
     seen.add(key);
     out.push(srv);
   }
