@@ -2,6 +2,12 @@
 
 This document summarizes the architectural compliance boundaries enforced across `agyro`.
 
+## Reference Document & Date
+
+- **Reference document:** [Google Antigravity Additional Terms of Service](https://antigravity.google/terms)
+- **Revision verified:** **December 2026 Section 6 revision**, which clarifies permitted third-party MCP/CLI workflows and isolates enforcement strictly to Antigravity access.
+- **Verification date:** **December 2026**. The official terms page does not print a static header date, so this repository records the verification date explicitly instead of quoting a page date.
+
 ## Core Principles
 
 1. **Official surfaces only:** Every integration uses documented Antigravity extension points: local stdio MCP (`mcp_config.json`), MCP App UI (`SEP-1865`), native plugins (`plugin.json` + `hooks.json`), global rules (`AGENTS.md`), and user subagents (`agents/*.md`). Zero modifications to Antigravity binaries, `app.asar`, or internal state databases.
@@ -10,3 +16,51 @@ This document summarizes the architectural compliance boundaries enforced across
 4. **No auto-approve bypasses:** Neither `harness-guardrails` nor `hooks/` ever emit `auto_approve` or add `mcp(*)` bypass rules. Antigravity's native approval gating stays intact.
 5. **Local-only quality & memory tools:** Layer 1 `quality-gate.mjs` runs deterministic local CLIs (`gitleaks`, `ruff`, `pyright`, `biome`, `ohmyrust`, `ohmygo`, `PSScriptAnalyzer`, `shellcheck`). `memory-bridge.mjs` talks strictly to local `mnemon` storage with deterministic secret filtering and deduplication.
 6. **Zero raw credentials:** All configuration examples contain placeholders only; real secrets live exclusively in user environment variables.
+
+## Self-Verification Checklist
+
+Run these commands from the repository root. Every check is local.
+
+### 1. Test suites
+
+```bash
+node router/test/selftest.mjs
+node --test router/test/router-v2.test.mjs
+node --test plugins/harness-guardrails/test/safety-guard.test.mjs
+```
+
+- `selftest.mjs` exercises limit classification, secret redaction, REST streaming, cascade handoff, checkpoints, ACP limit detection, and the tool schema.
+- `router-v2.test.mjs` covers env isolation (`ANTIGRAVITY_CSRF_TOKEN` never reaches external subprocesses), secret redaction, config validation, ledger/cooldown behavior, and anti-recursion paths.
+- `safety-guard.test.mjs` covers hard-deny on `mcp_oauth_tokens.json` and `app.asar`, protected read-only directories (`SAFETY_READONLY_DIRS`), secret-file `force_ask`, and destructive-command guards.
+
+### 2. Secret scan
+
+```bash
+gitleaks detect --source . --redact
+```
+
+`router/test/` contains only synthetic dummy fixtures; there are zero real credentials in the repository.
+
+### 3. Grep checks (negative invariants)
+
+```bash
+# No auto_approve emission in code, hooks, or configs (docs prose excluded)
+rg -n "auto_approve" router plugins hooks tools configs --glob "!*.md"
+# Expected: no matches.
+
+# No wrappers invoking the Antigravity CLI
+rg -n "agy\s+-p|agy\s+acp" router plugins hooks tools configs --glob "!*.md"
+# Expected: no matches.
+
+# mcp_oauth_tokens.json appears only in deny-lists and deny test fixtures, never as a read target
+rg -n "mcp_oauth_tokens" router plugins hooks tools configs --glob "!*.md"
+# Expected: only deny-list markers (router/acp-client.mjs TOS_READ_MARKERS,
+# tools/common-layer/safety-rules.mjs TOS_MARKERS) and the deny fixture in
+# plugins/harness-guardrails/test/safety-guard.test.mjs.
+
+# No direct reads of OAuth/runtime state
+rg -n "mcp_oauth_tokens.*read|readFile.*mcp_oauth_tokens" router tools plugins hooks --glob "!*.md"
+# Expected: no matches.
+```
+
+If `rg` is unavailable, `git grep -n "<pattern>" -- router plugins hooks tools configs` produces equivalent results.

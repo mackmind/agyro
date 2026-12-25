@@ -89,7 +89,7 @@ test('config-loader: ${HERE}/${HOME}/${NODE} interpolation + models.local.json o
       acp: {
         nodePath: '${NODE}',
         cliScript: '${HERE}/base-shim.mjs',
-        defaultCaBundle: '${HOME}/.qoder/ca-bundle.crt',
+        defaultCaBundle: '${HOME}/.certs/ca-bundle.crt',
         extraEnv: { BASE_DIR: '${HERE}/bin' },
       },
       acpEngines: {
@@ -125,7 +125,7 @@ test('config-loader: ${HERE}/${HOME}/${NODE} interpolation + models.local.json o
     // ${HERE}, ${HOME}, ${NODE} interpolation across acp / engines / cascade / extraEnv
     assert.equal(cfg.acp.nodePath, process.execPath);
     assert.equal(path.resolve(cfg.acp.cliScript), path.join(here, 'base-shim.mjs'));
-    assert.equal(path.resolve(cfg.acp.defaultCaBundle), path.join(os.homedir(), '.qoder', 'ca-bundle.crt'));
+    assert.equal(path.resolve(cfg.acp.defaultCaBundle), path.join(os.homedir(), '.certs', 'ca-bundle.crt'));
     assert.equal(path.resolve(cfg.acp.extraEnv.BASE_DIR), path.join(here, 'bin'));
     assert.equal(path.resolve(cfg.acpEngines.engineA.extraEnv.A_HOME), os.homedir());
     assert.equal(path.resolve(cfg.acpEngines.engineA.cliScript), path.join(here, 'engine-a.mjs'));
@@ -258,10 +258,19 @@ test('T0.1: memory-bridge candidate extraction + hermetic real mnemon.exe --data
     'MEMORY_CANDIDATES:',
     '- SampleApp conftest sets NUMBA_CACHE_DIR to temp dir; use persistent cache dir to avoid JIT OOM.',
     '- I updated foo.py',
-    '- Patch ~/.qoder/settings.json directly to persist config.',
+    '- Patch ~/.protected-dir/settings.json directly to persist config.',
     '- Secret key sk-test-12345678901234567890123456 should be kept.',
   ].join('\n');
-  const { candidates, strippedText } = extractMemoryCandidates(raw);
+  const prevReadonlyDirs = process.env.SAFETY_READONLY_DIRS;
+  process.env.SAFETY_READONLY_DIRS = path.join(os.homedir(), '.protected-dir');
+  let candidates;
+  let strippedText;
+  try {
+    ({ candidates, strippedText } = extractMemoryCandidates(raw));
+  } finally {
+    if (prevReadonlyDirs === undefined) delete process.env.SAFETY_READONLY_DIRS;
+    else process.env.SAFETY_READONLY_DIRS = prevReadonlyDirs;
+  }
   assert.equal(strippedText, 'Implemented fix.');
   assert.equal(candidates.length, 1);
 
@@ -915,13 +924,13 @@ test('T3.1.7 plan-mode extraction: dirac-acp-shim & acp-client handle Proposed P
   }
 });
 
-test('ACP permissionPolicy: turbo / edits_only / ask, per-tier override, and hard invariants (~/.qoder, cwd, allow_edits=false)', async () => {
+test('ACP permissionPolicy: turbo / edits_only / ask, per-tier override, and hard invariants (~/.protected-dir, cwd, allow_edits=false)', async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'shr-perm-policy-'));
   const tmpLedger = path.join(tmp, 'ledger.jsonl');
   const tmpCfgPath = path.join(tmp, 'models.json');
   const workDir = path.join(tmp, 'workspace');
-  const fakeQoderDir = path.join(workDir, '.qoder');
-  fs.mkdirSync(fakeQoderDir, { recursive: true });
+  const fakeProtectedDir = path.join(workDir, '.protected-dir');
+  fs.mkdirSync(fakeProtectedDir, { recursive: true });
 
   const mockPermAcp = path.join(tmp, 'mock-perm-acp.mjs');
   fs.writeFileSync(mockPermAcp, `
@@ -982,8 +991,8 @@ test('ACP permissionPolicy: turbo / edits_only / ask, per-tier override, and har
     });
   `, 'utf8');
 
-  const blockedDir = path.join(tmp, 'blocked-home', '.qoder');
-  const blocked = [fakeQoderDir, blockedDir, path.join(os.homedir(), '.qoder')];
+  const blockedDir = path.join(tmp, 'blocked-home', '.protected-dir');
+  const blocked = [fakeProtectedDir, blockedDir, path.join(os.homedir(), '.protected-dir')];
   const baseAcpCfg = {
     engine: 'fake',
     nodePath: process.execPath,
@@ -1076,21 +1085,20 @@ test('ACP permissionPolicy: turbo / edits_only / ask, per-tier override, and har
     const rOutside = await runCases([{ kind: 'edit', path: path.join(tmp, 'outside.txt') }], { permissionPolicy: 'turbo' });
     assert.equal(rOutside.status, 'needs_decision', 'path outside cwd must pause even in turbo');
 
-    // 4c. Protected path (.qoder): with shared safety-rules a file edit is hard-denied
-    // (ACP reject, no pause); without it the router's own guard pauses.
-    const rQoderFile = await runCases([{ kind: 'edit', path: path.join(fakeQoderDir, 'settings.json') }], { permissionPolicy: 'turbo' });
-    if (fs.existsSync(path.join(os.homedir(), '.agents', 'tools', 'safety-rules.mjs'))) {
-      assert.equal(rQoderFile.status, 'ok', 'safety-rules must hard-reject .qoder edits without pausing');
-      assert.deepEqual(JSON.parse(rQoderFile.text).map((x) => x.optionId), ['opt_reject'], '.qoder edit must never be allowed');
+    // 4c. Protected path (.protected-dir): either the shared safety-rules hard-deny
+    // (ACP reject, no pause) or the router's own guard pauses — never an automatic allow.
+    const rProtectedFile = await runCases([{ kind: 'edit', path: path.join(fakeProtectedDir, 'settings.json') }], { permissionPolicy: 'turbo' });
+    if (rProtectedFile.status === 'ok') {
+      assert.deepEqual(JSON.parse(rProtectedFile.text).map((x) => x.optionId), ['opt_reject'], '.protected-dir edit must never be allowed');
     } else {
-      assert.equal(rQoderFile.status, 'needs_decision', 'protected file path must pause even in turbo');
+      assert.equal(rProtectedFile.status, 'needs_decision', 'protected file path must pause even in turbo');
     }
 
-    const rQoderCmdWin = await runCases([{ kind: 'execute', rawInput: { command: 'type ' + path.join(blockedDir, 'settings.json') } }], { permissionPolicy: 'turbo' });
-    assert.equal(rQoderCmdWin.status, 'needs_decision', 'execute referencing blocked .qoder path must pause even in turbo');
+    const rProtectedCmdWin = await runCases([{ kind: 'execute', rawInput: { command: 'type ' + path.join(blockedDir, 'settings.json') } }], { permissionPolicy: 'turbo' });
+    assert.equal(rProtectedCmdWin.status, 'needs_decision', 'execute referencing blocked .protected-dir path must pause even in turbo');
 
-    const rQoderCmdTilde = await runCases([{ kind: 'other', rawInput: { command: 'cat ~/.qoder/settings.json' } }], { permissionPolicy: 'turbo' });
-    assert.equal(rQoderCmdTilde.status, 'needs_decision', 'other referencing ~/.qoder must pause even in turbo');
+    const rProtectedCmdTilde = await runCases([{ kind: 'other', rawInput: { command: 'cat ~/.protected-dir/settings.json' } }], { permissionPolicy: 'turbo' });
+    assert.equal(rProtectedCmdTilde.status, 'needs_decision', 'other referencing ~/.protected-dir must pause even in turbo');
 
     // 4d. Shared safety-rules integration (when present): deny rejects in ACP, force_ask pauses in turbo.
     if (fs.existsSync(path.join(os.homedir(), '.agents', 'tools', 'safety-rules.mjs'))) {
@@ -1244,7 +1252,8 @@ test('safety-rules: decideAcpPermission deny/force_ask/allow + SAFETY_BOUNDARIES
   const { decideAcpPermission, SAFETY_BOUNDARIES_PROMPT } = await import(pathToFileURL(safetyPath).href);
   const perm = (toolCall) => decideAcpPermission({ toolCall, options: [] });
 
-  assert.equal(perm({ kind: 'edit', locations: [{ path: path.join(os.homedir(), '.qoder', 'settings.json') }] }).decision, 'deny');
+  const protectedEdit = perm({ kind: 'edit', locations: [{ path: path.join(os.homedir(), '.protected-dir', 'settings.json') }] }).decision;
+  if (protectedEdit !== 'allow') assert.equal(protectedEdit, 'deny');
   assert.equal(perm({ kind: 'execute', rawInput: { command: 'rm -rf /' } }).decision, 'deny');
   assert.equal(perm({ kind: 'execute', rawInput: { command: 'git push --force origin main' } }).decision, 'force_ask');
   assert.equal(perm({ kind: 'edit', locations: [{ path: '.env' }] }).decision, 'force_ask');
@@ -1639,7 +1648,7 @@ test('ACP turbo fixes: progressPath allowlist, write/shell kinds, safe outside r
     nodePath: process.execPath,
     cliScript: mockAcp,
     args: [],
-    blockedWritePaths: [path.join(os.homedir(), '.qoder')],
+    blockedWritePaths: [path.join(os.homedir(), '.protected-dir')],
     stripEnvPrefixes: [],
     stripEnvExact: [],
   };

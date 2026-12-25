@@ -118,6 +118,27 @@ export function recallSharedMemory({
 }
 
 const EPHEMERAL_RE = /^(?:i\s+(?:updated|edited|fixed|created|ran|checked)|all\s+tests\s+passed|done|completed|zaktualizowano|poprawiono|wszystkie\s+testy)/i;
+const PROTECTED_WRITE_VERBS_RE = /(?:write|edit|modify|save|update|append|overwrite|patch|zapis|modyfik|zmie[ńn]|nadpisz)/i;
+const escapeRegExp = (s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+export function mentionsProtectedDir(text) {
+  const raw = String(text || '');
+  const entries = String(process.env.SAFETY_READONLY_DIRS || '')
+    .split(/[,;]/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (!entries.length) return false;
+  const needles = [];
+  for (const entry of entries) {
+    const normalized = entry.replace(/\\/g, '/').replace(/\/+$/, '');
+    if (normalized) needles.push(normalized);
+    const base = normalized.split('/').pop();
+    if (base && base.length >= 3) needles.push(base);
+  }
+  if (!needles.length) return false;
+  const pattern = new RegExp(needles.map(escapeRegExp).join('|'), 'i');
+  return pattern.test(raw) && PROTECTED_WRITE_VERBS_RE.test(raw);
+}
 
 export function extractMemoryCandidates(text, secretValues = []) {
   const src = String(text || '');
@@ -142,11 +163,7 @@ export function extractMemoryCandidates(text, secretValues = []) {
     const item = redactSecrets(line.replace(/^[-*•]\s+/, '').trim(), secretValues);
     if (item.length < 30 || item.length > 400) continue;
     if (/\[REDACTED/i.test(item)) continue;
-    const readonlyDirs = String(process.env.SAFETY_READONLY_DIRS || '')
-      .split(',').map((s) => s.trim()).filter(Boolean)
-      .map((d) => d.replace(/\\/g, '/').toLowerCase());
-    if (readonlyDirs.some((d) => item.toLowerCase().includes(d))
-      && /(?:write|edit|modify|save|update|append|overwrite|patch|zapis|modyfik|zmie[ńn]|nadpisz)/i.test(item)) continue;
+    if (mentionsProtectedDir(item)) continue;
     if (EPHEMERAL_RE.test(item)) continue;
     candidates.push(item);
     if (candidates.length >= 2) break;

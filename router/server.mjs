@@ -93,7 +93,7 @@ const TOOLS = [
         mode: { type: 'string', enum: ['auto', 'acp_only', 'rest_only'], description: 'Domyślnie auto.' },
         strict_model: { type: 'boolean', description: 'Tylko trasy pasujące do preferred_model (bez fallbacku).' },
         allow_edits: { type: 'boolean', description: 'Czy agent ACP może edytować pliki (domyślnie true). REST zwraca tylko kod/tekst.' },
-        allow_protected_paths: { type: 'boolean', description: 'Zezwól na zapis w chronionych katalogach Qoder (tylko po zgodzie użytkownika).' },
+        allow_protected_paths: { type: 'boolean', description: 'Zezwól na zapis w skonfigurowanych chronionych katalogach (blockedWritePaths / SAFETY_READONLY_DIRS) (tylko po zgodzie użytkownika).' },
         resume_session_id: { type: 'string', description: 'ID sesji z komunikatu ' + MARKER + '.' },
         decision_reply: { type: 'string', description: 'Odpowiedź/decyzja dla subagenta.' },
         reasoning_effort: { type: 'string', enum: ['max', 'ultra', 'xhigh', 'high', 'medium', 'low', 'off'], description: 'Poziom rozumowania (domyślnie max — wybiera najwyższy wspierany poziom).' },
@@ -252,7 +252,7 @@ function applyGoalMode(task, goalMode) {
   return GOAL_INSTRUCTIONS + task;
 }
 
-// ---- Progress checkpoint files (always under smart-hybrid-router/runs, never in project/Qoder dirs) ----
+// ---- Progress checkpoint files (always under smart-hybrid-router/runs, never in project or protected dirs) ----
 const RUNS_DIR = path.join(HERE, 'runs');
 const RUNS_PRUNE_INTERVAL_MS = 60 * 60 * 1000;
 let lastRunsPruneAt = 0;
@@ -480,7 +480,7 @@ async function delegate(args) {
   if (!fs.existsSync(cwd)) return text(`working_directory nie istnieje: ${cwd}`, true);
   const allowEdits = args.allow_edits !== false;
   if (allowEdits && !args.allow_protected_paths && isProtectedPath(cwd, cfg.acp.blockedWritePaths)) {
-    return text(`${MARKER}: Ścieżka robocza należy do chronionego katalogu Qoder (${cwd}). Potwierdź wyraźnie z użytkownikiem i przekaż allow_protected_paths=true lub użyj allow_edits=false.`);
+    return text(`${MARKER}: Ścieżka robocza należy do chronionego katalogu (${cwd}). Potwierdź wyraźnie z użytkownikiem i przekaż allow_protected_paths=true lub użyj allow_edits=false.`);
   }
   // Split files vs images so binary images are never read as UTF-8 text.
   const rawFiles = Array.isArray(args.file_paths) ? args.file_paths : [];
@@ -1109,6 +1109,7 @@ async function buildRouterState() {
     enginesAvailable,
     pausedSessionsCount: pausedSessions.size,
     updatedAt: new Date().toISOString(),
+    locale: process.env.AGY_LOCALE || process.env.LC_ALL || process.env.LANG || Intl.DateTimeFormat().resolvedOptions().locale || 'en',
     activeTasks: [...activeTasks.values()],
     recentRuns: [...recentRuns],
     routes,

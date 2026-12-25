@@ -13,9 +13,9 @@ const result = await build({
 const js = result.outputFiles[0].text.replace(/<\/script/gi, '<\\/script');
 const css = fs.readFileSync(path.join(here, 'src', 'style.css'), 'utf8');
 const html = `<!doctype html>
-<html lang="pl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>agyro</title><style>${css}</style></head>
-<body><div id="root"><p style="padding:16px;font-family:system-ui">Ładowanie…</p></div>
+<body><div id="root"><p style="padding:16px;font-family:system-ui">Loading…</p></div>
 <script type="module">${js}</script></body></html>`;
 fs.writeFileSync(out, html, 'utf8');
 const bytes = Buffer.byteLength(html);
