@@ -1,12 +1,12 @@
 ﻿{
-  "name": "smart-hybrid-router-ui",
+  "name": "agyro-ui",
   "private": true,
   "type": "module",
   "scripts": { "build": "node build.mjs" },
   "dependencies": {
     "@modelcontextprotocol/ext-apps": "^1.0.0",
-    "@modelcontextprotocol/sdk": "^1.20.0",
-    "zod": "^3.25.0"
+    "@modelcontextprotocol/sdk": "^1.29.0",
+    "zod": "^4.6.6"
   },
   "devDependencies": {
     "esbuild": "latest"
