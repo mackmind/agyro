@@ -190,6 +190,40 @@ const en = {
   lang_auto: 'Auto',
   lang_en: 'EN',
   lang_pl: 'PL',
+
+  keys_btn: '🔑 API Keys',
+  keys_title: 'API Keys & CLI Providers',
+  keys_subtitle: 'Configure API keys as environment variables (never paste raw keys into models.json). Restart the MCP host after updating env vars.',
+  keys_close: 'Close',
+  key_set: '✓ SET',
+  keys_open: 'Open ↗',
+  keys_cli_badge: 'CLI',
+  openUrlFallback: 'Open in browser: {url}',
+  invalidUrl: 'Invalid URL (only https:// links are allowed).',
+
+  key_p_google_ai_name: 'Google AI Studio',
+  key_p_google_ai_note: 'Gemini API Tier 1 key for Dirac AST routes (neon / helium).',
+  key_p_google_dev_name: 'Google Developer Program',
+  key_p_google_dev_badge: '$10/mo',
+  key_p_google_dev_note: 'Pro plan includes $10/mo in Google Cloud / Gemini API credits.',
+  key_p_deepseek_name: 'DeepSeek',
+  key_p_deepseek_note: 'Direct REST API for DeepSeek V4.1 Flash (fast & low cost).',
+  key_p_openrouter_name: 'OpenRouter',
+  key_p_openrouter_note: 'Free :free models, Nemotron 3.5 routes & balance tracking.',
+  key_p_meta_name: 'Meta AI',
+  key_p_meta_note: 'Muse Spark 1.3 & Muse Ember 1.1 REST routes (1M context).',
+  key_p_opencode_name: 'OpenCode Zen',
+  key_p_opencode_note: 'Free ACP models via OpenCode CLI plus optional Zen REST key.',
+  key_p_siliconflow_name: 'SiliconFlow',
+  key_p_siliconflow_note: 'Fast REST inference & balance check for DeepSeek models.',
+  key_p_longcat_name: 'LongCat',
+  key_p_longcat_note: 'LongCat 2.5 Preview REST endpoint for advanced / reviewer tiers.',
+  key_p_vibe_name: 'Mistral / Vibe CLI',
+  key_p_vibe_note: 'Local Vibe ACP binary for GLM 5.3, Mistral Large 4 & DeepSeek.',
+  key_p_freebuff_name: 'Freebuff CLI',
+  key_p_freebuff_note: 'Local Freebuff ACP bridge (uses your signed-in Freebuff session).',
+  key_p_commandcode_name: 'Command Code CLI',
+  key_p_commandcode_note: 'Primary ACP runner supporting BYOK routes (DeepSeek, OpenRouter, Muse).',
 };
 
 const pl = {
@@ -345,12 +379,47 @@ const pl = {
   lang_auto: 'Auto',
   lang_en: 'EN',
   lang_pl: 'PL',
+
+  keys_btn: '🔑 Klucze API',
+  keys_title: 'Klucze API i dostawcy CLI',
+  keys_subtitle: 'Ustaw klucze API jako zmienne środowiskowe (nigdy nie wklejaj surowych kluczy do models.json). Po zmianie zmiennych zrestartuj hosta MCP.',
+  keys_close: 'Zamknij',
+  key_set: '✓ USTAWIONY',
+  keys_open: 'Otwórz ↗',
+  keys_cli_badge: 'CLI',
+  openUrlFallback: 'Otwórz w przeglądarce: {url}',
+  invalidUrl: 'Nieprawidłowy URL (dozwolone wyłącznie linki https://).',
+
+  key_p_google_ai_name: 'Google AI Studio',
+  key_p_google_ai_note: 'Klucz Gemini API Tier 1 dla tras Dirac AST (neon / helium).',
+  key_p_google_dev_name: 'Google Developer Program',
+  key_p_google_dev_badge: '$10/mies.',
+  key_p_google_dev_note: 'Plan Pro zawiera $10/mies. kredytów Google Cloud / Gemini API.',
+  key_p_deepseek_name: 'DeepSeek',
+  key_p_deepseek_note: 'Bezpośrednie REST API dla DeepSeek V4.1 Flash (szybki i tani).',
+  key_p_openrouter_name: 'OpenRouter',
+  key_p_openrouter_note: 'Darmowe modele :free, trasy Nemotron 3.5 i podgląd salda.',
+  key_p_meta_name: 'Meta AI',
+  key_p_meta_note: 'Trasy REST Muse Spark 1.3 i Muse Ember 1.1 (kontekst 1M).',
+  key_p_opencode_name: 'OpenCode Zen',
+  key_p_opencode_note: 'Darmowe modele ACP przez OpenCode CLI oraz opcjonalny klucz Zen REST.',
+  key_p_siliconflow_name: 'SiliconFlow',
+  key_p_siliconflow_note: 'Szybkie REST API i podgląd salda dla modeli DeepSeek.',
+  key_p_longcat_name: 'LongCat',
+  key_p_longcat_note: 'Endpoint REST LongCat 2.5 Preview dla tierów advanced / reviewer.',
+  key_p_vibe_name: 'Mistral / Vibe CLI',
+  key_p_vibe_note: 'Lokalny binarny Vibe ACP dla GLM 5.3, Mistral Large 4 i DeepSeek.',
+  key_p_freebuff_name: 'Freebuff CLI',
+  key_p_freebuff_note: 'Lokalny most Freebuff ACP (używa zalogowanej sesji Freebuff).',
+  key_p_commandcode_name: 'Command Code CLI',
+  key_p_commandcode_note: 'Główny runner ACP obsługujący trasy BYOK (DeepSeek, OpenRouter, Muse).',
 };
 
 export function createT(lang) {
   const dict = lang === 'pl' ? pl : en;
   return (key, vars = {}) => {
+    const vObj = typeof vars === 'string' ? { url: vars, value: vars } : (vars || {});
     const val = dict[key] ?? en[key] ?? key;
-    return String(val).replace(/\{(\w+)\}/g, (_, k) => (vars[k] ?? ''));
+    return String(val).replace(/\{(\w+)\}/g, (_, k) => (vObj[k] ?? ''));
   };
 }

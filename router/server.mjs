@@ -21,6 +21,8 @@ const MARKER = '[WYMAGANA DECYZJA SUBAGENTA]';
 const APP_URI = 'ui://agyro/app.html';
 const APP_MIME = 'text/html;profile=mcp-app';
 const APP_HTML_PATH = process.env.AGYRO_APP_HTML || process.env.SMART_ROUTER_APP_HTML || path.join(HERE, 'app.html');
+const AGYRO_ICON_DATA_URI = 'data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAxMjggMTI4IiBmaWxsPSJub25lIj4KICA8ZGVmcz4KICAgIDxsaW5lYXJHcmFkaWVudCBpZD0iYWd5cm8tYmFyIiB4MT0iNjQiIHkxPSIxNCIgeDI9IjY0IiB5Mj0iNjgiIGdyYWRpZW50VW5pdHM9InVzZXJTcGFjZU9uVXNlIj4KICAgICAgPHN0b3Agb2Zmc2V0PSIwJSIgc3RvcC1jb2xvcj0iIzQyODVGNCIvPgogICAgICA8c3RvcCBvZmZzZXQ9IjM1JSIgc3RvcC1jb2xvcj0iI0VBNDMzNSIvPgogICAgICA8c3RvcCBvZmZzZXQ9IjcwJSIgc3RvcC1jb2xvcj0iI0ZCQkMwNSIvPgogICAgICA8c3RvcCBvZmZzZXQ9IjEwMCUiIHN0b3AtY29sb3I9IiMzNEE4NTMiLz4KICAgIDwvbGluZWFyR3JhZGllbnQ+CiAgICA8bGluZWFyR3JhZGllbnQgaWQ9ImFneXJvLW9yYml0IiB4MT0iNDUiIHkxPSI4OCIgeDI9IjgzIiB5Mj0iMTA0IiBncmFkaWVudFVuaXRzPSJ1c2VyU3BhY2VPblVzZSI+CiAgICAgIDxzdG9wIG9mZnNldD0iMCUiIHN0b3AtY29sb3I9IiNGQkJDMDUiLz4KICAgICAgPHN0b3Agb2Zmc2V0PSIxMDAlIiBzdG9wLWNvbG9yPSIjMzRBODUzIi8+CiAgICA8L2xpbmVhckdyYWRpZW50PgogIDwvZGVmcz4KICA8cmVjdCB4PSI1MyIgeT0iMTQiIHdpZHRoPSIyMiIgaGVpZ2h0PSI1NCIgcng9IjExIiBmaWxsPSJ1cmwoI2FneXJvLWJhcikiLz4KICA8Y2lyY2xlIGN4PSI2NCIgY3k9Ijk2IiByPSIxOCIgc3Ryb2tlPSIjOUFBMEE2IiBzdHJva2Utb3BhY2l0eT0iMC40NSIgc3Ryb2tlLXdpZHRoPSIyIi8+CiAgPGVsbGlwc2UgY3g9IjY0IiBjeT0iOTYiIHJ4PSIxOSIgcnk9IjgiIHRyYW5zZm9ybT0icm90YXRlKDM1IDY0IDk2KSIgc3Ryb2tlPSIjNDI4NUY0IiBzdHJva2Utd2lkdGg9IjMiLz4KICA8ZWxsaXBzZSBjeD0iNjQiIGN5PSI5NiIgcng9IjE5IiByeT0iOCIgdHJhbnNmb3JtPSJyb3RhdGUoLTM1IDY0IDk2KSIgc3Ryb2tlPSJ1cmwoI2FneXJvLW9yYml0KSIgc3Ryb2tlLXdpZHRoPSIzIi8+CiAgPGNpcmNsZSBjeD0iNjQiIGN5PSI5NiIgcj0iNS41IiBmaWxsPSIjRUE0MzM1Ii8+CiAgPGNpcmNsZSBjeD0iNjIuMiIgY3k9Ijk0LjIiIHI9IjEuNiIgZmlsbD0iI0ZGRkZGRiIgZmlsbC1vcGFjaXR5PSIwLjkiLz4KPC9zdmc+Cg==';
+const AGYRO_ICONS = [{ src: AGYRO_ICON_DATA_URI, mimeType: 'image/svg+xml', sizes: ['any'] }];
 const log = (...a) => process.stderr.write('[router] ' + redactSecrets(a.join(' '), [...KNOWN_SECRETS]) + '\n');
 const KNOWN_SECRETS = new Set();
 
@@ -181,6 +183,7 @@ const TOOLS = [
     title: 'agyro',
     description: 'Otwiera interaktywny panel GUI Smart Hybrid Router: lista modeli, status kluczy i lokalnych usług, przełączniki kaskady.',
     inputSchema: { type: 'object', properties: {} },
+    icons: AGYRO_ICONS,
     _meta: {
       ui: { resourceUri: APP_URI },
       'com.google.antigravity/ui': { entrypoints: [{ type: 'aux_pane', title: 'agyro' }, { type: 'global', title: 'agyro' }] },
@@ -1406,14 +1409,14 @@ async function handle(msg) {
   try {
     switch (method) {
       case 'initialize':
-        return reply({ protocolVersion: params.protocolVersion || '2025-03-26', capabilities: { tools: {}, resources: {} }, serverInfo: { name: 'agyro', version: '2.3.0' } });
+        return reply({ protocolVersion: params.protocolVersion || '2025-03-26', capabilities: { tools: {}, resources: {} }, serverInfo: { name: 'agyro', version: '2.3.0', icons: AGYRO_ICONS } });
       case 'notifications/initialized':
       case 'notifications/cancelled':
         return;
       case 'ping':
         return reply({});
       case 'resources/list':
-        return reply({ resources: [{ uri: APP_URI, name: 'agyro UI', description: 'Panel GUI do podglądu, testowania i zarządzania modelami Smart Hybrid Router.', mimeType: APP_MIME, _meta: { ui: { prefersBorder: false } } }] });
+        return reply({ resources: [{ uri: APP_URI, name: 'agyro UI', description: 'Panel GUI do podglądu, testowania i zarządzania modelami Smart Hybrid Router.', mimeType: APP_MIME, icons: AGYRO_ICONS, _meta: { ui: { prefersBorder: false } } }] });
       case 'resources/templates/list':
         return reply({ resourceTemplates: [] });
       case 'resources/read': {

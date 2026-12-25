@@ -1,15 +1,19 @@
+<p align="center"><img src="./assets/agyro-icon.png" alt="agyro emblem" width="220" /></p>
+
 # agyro
+
+> **Drive a multi-provider agent team directly from Antigravity, making the best use of your Gemini Plan while ensuring full ToS compliance.**
 
 **ToS-compliant MCP model router, deterministic safety guardrails, secret-free HTTP bridge, and reusable custom harness kit for Google Antigravity.**
 
 ## Why agyro?
 
-- **Tiered ACP & OpenAI-compatible REST cascade:** One MCP tool call fans out across a declarative tier chain (`neon`, `helium`, `advanced`, `reviewer`, `coder`, `routine`, `multimodal`) of local ACP agents and OpenAI-compatible REST endpoints. Automatic failover, persistent rate-limit/quota cooldowns, and Return-and-Resume handoffs keep work moving when a provider throttles, exhausts quota, or retires a model.
-- **Bilingual EN / PL MCP App GUI (`app.html`):** Manage routes, tiers, usage, and budgets in an interactive panel. It detects the host/system locale automatically (Antigravity host context, router locale, `navigator.language`) and offers a manual override (`Auto / EN / PL`).
+- **Tiered ACP & OpenAI-compatible REST cascade:** One MCP tool call fans out across a declarative 7-tier chain (`neon`, `helium`, `advanced`, `reviewer`, `coder`, `routine`, `multimodal`) spanning **37 pre-configured routes** across local ACP agents and OpenAI-compatible REST endpoints. Automatic failover, persistent cooldowns, and Return-and-Resume handoffs keep work moving when a provider throttles, exhausts quota, or retires a model.
+- **Bilingual EN / PL MCP App GUI (`app.html`):** Manage routes, tiers, usage, budgets, and provider keys in an interactive panel. It auto-detects host/system locale (`Auto / EN / PL`) and includes an **API Keys** menu with one-click links to every provider's key portal.
 - **3-layer Bugbot verification loop:**
-  - **Layer 1 - deterministic gate (0 LLM tokens):** `gitleaks` secret scan, linters, and targeted tests run locally before any model is consulted.
+  - **Layer 1 - deterministic gate (0 LLM tokens):** `gitleaks` secret scan, auto-detected linters, and targeted tests run locally before any external model is consulted.
   - **Layer 2 - cross-model anti-echo diff review:** a different model family reviews the diff so the implementation model never grades its own blind spots.
-  - **Layer 3 - final architect audit:** last-pass review of scope, safety boundaries, and risk.
+  - **Layer 3 - final architect audit:** last-pass review of scope, safety boundaries, and risk in Antigravity.
 - **Deterministic `harness-guardrails`:** A `PreToolUse` safety hook enforcing read-only path protection via `SAFETY_READONLY_DIRS`, secret-file guards, destructive-command checks, and ToS boundaries. Zero `auto_approve` bypasses and zero `mcp(*)` bypass rules.
 - **Zero-token Git shadow-ref snapshots:** `tools/git-snapshots/` checkpoints the working tree under `refs/agy-checkpoints/*` without spending LLM tokens.
 - **Secret-free `env-http-bridge`:** Local stdio <-> Streamable HTTP MCP bridge that injects auth headers and query params at runtime from environment variables only. No raw credentials ever live in config files.
@@ -18,38 +22,101 @@
 
 ```mermaid
 flowchart LR
-    AGY["Google Antigravity host"] -->|"MCP stdio (one-way)"| MCP["agyro MCP router<br/>router/server.mjs"]
-    MCP -->|"buildSanitizedEnv() strips<br/>GOOGLE_* / GEMINI_* / ANTIGRAVITY_*"| ACP["External ACP agents<br/>vibe, opencode, dirac, perch, freebuff"]
-    MCP -->|"apiKeyEnv lookup only<br/>(OpenAI-compatible REST)"| REST["External REST providers<br/>DeepSeek, Meta, OpenRouter, ..."]
-    MCP --> L1["Layer 1 local CLI gate<br/>gitleaks + linters + targeted tests<br/>(0 LLM tokens)"]
-    MCP --> MEM["Local mnemon memory<br/>gated recall / capture"]
+  AGY["Google Antigravity Host"] -->|"MCP stdio one-way"| MCP["agyro MCP Router"]
+  MCP -->|"Sanitized env"| ACP["External ACP Agents"]
+  MCP -->|"apiKeyEnv only"| REST["OpenAI-Compatible REST"]
+  MCP -->|"0 LLM tokens"| L1["Layer 1 Local CLI Gate"]
+  MCP -->|"Gated local recall"| MEM["Local mnemon Memory"]
 ```
+
+| Node | Component | Role & Isolation Boundary |
+|------|-----------|---------------------------|
+| **agyro MCP Router** | `router/server.mjs` | Exposes `delegate_smart_task`, quality gate, diff review, usage reporting, and the `app.html` MCP App UI over stdio. |
+| **External ACP Agents** | `router/acp-client.mjs` + `*-acp-shim.mjs` | Spawns `commandcode`, `perch`, `freebuff`, `vibe`, `opencode`, and `dirac` through `buildSanitizedEnv()`, which strips `GOOGLE_*`, `GEMINI_*`, `ANTIGRAVITY_*`, and `CLOUDSDK_*` before launch. |
+| **OpenAI-Compatible REST** | `router/rest-client.mjs` | Streams chat completions via `apiKeyEnv` lookup only (never raw keys) across Meta AI, DeepSeek, OpenRouter, OpenCode Zen, LongCat, SiliconFlow, and FreeLLMAPI. |
+| **Layer 1 Local CLI Gate** | `router/quality-gate.mjs` | Runs `gitleaks`, language linters, and targeted tests locally using **0 LLM tokens** before external review. |
+| **Local mnemon Memory** | `router/memory-bridge.mjs` | Performs gated local recall and secret-filtered, deduplicated insight capture against local `mnemon` storage. |
 
 Delegation is strictly one-way: Antigravity initiates; neither `agyro` nor any external provider invokes, wraps, or proxies Antigravity (`agy`, `agy -p`, `agy acp`). Results return only as MCP responses on the same stdio session.
 
+## Supported Models & Tiers
+
+`router/models.example.json` ships with **7 tiers** and **37 pre-configured routes** (you only need to keep enabled the routes for providers whose API keys or local CLIs you have configured):
+
+### Tier Cascade
+
+| Tier | Purpose | Fallback Target |
+|------|---------|-----------------|
+| `neon` | Gemini 4 Neon via Dirac AST/SQLite + hash-edits (Tier 1, no MCP) | `helium` |
+| `helium` | Gemini 4 Helium via Dirac AST/SQLite + hash-edits (Tier 1, no MCP) | `advanced` |
+| `advanced` | Multi-file complex engineering, hard debugging, 1M-4M context | `reviewer` |
+| `reviewer` | Cross-model Bugbot Layer 2 diff review (auto-excludes author family) | `coder` |
+| `coder` | Default daily implementation, refactoring, tests, and bug fixes | `routine` |
+| `routine` | Lightweight/free tasks, boilerplate, short transforms, memory checks | `null` |
+| `multimodal` | UI screenshots, diagrams, and visual bugs (auto-selected on `image_paths`) | `coder` |
+
+> **Dirac Gemini 4 Helium / Neon & Google AI Credits:** The `dirac` engine integrates cleanly with **Google AI Pro / Google Developer Program** monthly GenAI credits (`$10/mo`) using an isolated `GEMINI_API_KEY` mapped through `passEnvMap` (`DIRAC_API_KEY`), paired with a built-in **`$10/mo` soft-cap budget guard** (`warnAtPct: 80`, `softBlockAtPct: 100`) in `models.example.json`.
+
+### Pre-Configured Routes (37 Total)
+
+| Provider / Engine | Models Included (Route IDs) | Tiers | Auth / Key |
+|-------------------|-----------------------------|-------|------------|
+| **Dirac ACP** (4) | `gemini-4-helium` (`dirac-gemini-4-helium`), `gemini-4-neon` (`dirac-gemini-4-neon`), `gemini-4-argon` (`dirac-gemini-4-argon`, off), `gemini-4-carbon` (`dirac-gemini-4-carbon`, off) | `helium`, `neon`, `advanced` | `GEMINI_API_KEY` via `passEnvMap` (`DIRAC_API_KEY`, isolated) |
+| **OpenCode ACP** (7) | `opencode/nemotron-3.5-super-vl-free`, `opencode/hy4-flash-free`, `opencode/deepseek-v4.1-flash-free`, `opencode/muse-ember-1.1-free`, `opencode/mimo-v2.6-flash-free`, `opencode/flint-v1.1-free`, `opencode/iceman-free` (`stealth`) | `advanced`, `reviewer`, `coder`, `routine`, `multimodal` | OpenCode CLI (`OPENCODE_ACP_BIN`) |
+| **OpenCode Zen REST** (1) | `nemotron-3.5-lightning-free` (`zen-rest-nemotron-3.5-lightning-free`, off) | `routine` | `OPENCODE_API_KEY` |
+| **Command Code ACP** (5) | `deepseek-direct/deepseek-flash` (`acp-deepseek-v4.1-flash`), `meta-ai/muse-spark-1.3` (`acp-muse-spark-1.3`), `meta-ai/muse-ember-1.1` (`acp-muse-ember-1.1`), `openrouter-byok/openrouter/free` (`acp-openrouter-free`), `longcat/longcat-2.5-preview` (`acp-longcat-2.5`, off) | `advanced`, `coder`, `routine` | Command Code CLI + BYOK env keys |
+| **Perch ACP** (3) | `pro` (`perch-roost-pro`, Roost Pro 1M), `deepseek-v4.1-flash-1017` (`perch-deepseek-v4.1-flash`), `standard` (`perch-roost`, off) | `advanced`, `coder` | Perch CLI (`PERCH_BIN`) |
+| **Freebuff ACP** (1) | `deepseek-v4.1-flash-high` (`acp-freebuff`) | `coder` | Freebuff CLI (`FREEBUFF_MCP_CLI`) |
+| **Mistral Vibe ACP** (5) | `zai-glm-5-3` (`vibe-glm-5.3`, off), `zai-glm-5-3-flash` (`vibe-glm-5.3-flash`, off), `mistral-large-4-0` (`vibe-mistral-large-4`, off), `mistral-medium-latest` (`vibe-mistral-medium-3.5`, off), `deepseek-v4-1-flash-1017` (`vibe-deepseek-v4.1-flash`, off) | `advanced`, `reviewer`, `coder`, `multimodal` | Mistral Vibe CLI (`VIBE_ACP_BIN`) |
+| **Meta AI REST** (2) | `muse-spark-1.3` (`rest-muse-spark-1.3`), `muse-ember-1.1` (`rest-muse-ember-1.1`) | `advanced`, `reviewer`, `coder` | `META_API_KEY` |
+| **DeepSeek Direct REST** (1) | `deepseek-flash` (`rest-deepseek-v4.1-flash`) | `reviewer`, `coder` | `DEEPSEEK_API_KEY` |
+| **OpenRouter REST** (4) | `nvidia/nemotron-3.5-super-vl:free` (`rest-openrouter-nemotron-3.5-super-vl-free`), `nvidia/nemotron-3.5-lightning:free` (`rest-openrouter-nemotron-3.5-lightning-free`), `nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free` (`rest-openrouter-nemotron-nano-omni-free`), `openrouter/free` (`rest-openrouter-free`) | `reviewer`, `routine`, `multimodal` | `OPENROUTER_API_KEY` |
+| **LongCat REST** (1) | `LongCat-2.5-Preview` (`rest-longcat-2.5`, off) | `advanced`, `reviewer` | `LONGCAT_API_KEY` |
+| **SiliconFlow REST** (1) | `deepseek-ai/DeepSeek-V4.1-Flash` (`rest-siliconflow-deepseek-v4.1-flash`, off) | `coder` | `SILICONFLOW_API_KEY` |
+| **FreeLLMAPI Local REST** (2) | `fusion` (`freellmapi-fusion`, off), `auto` (`freellmapi-auto`, off) | Cascade / alias | `FREELLMAPI_API_KEY` (`127.0.0.1:31415`) |
+
 ## Quantified Benefits (Anonymized Real-World Telemetry)
 
-> These are aggregate local ledger metrics (`usage-ledger.jsonl`). They contain zero private repository names, prompts, file paths, or account identifiers.
+> Aggregate local ledger telemetry (`usage-ledger.jsonl`). Contains zero private repository names, prompts, file paths, or account identifiers.
 
-- **33.4M+ input tokens & 254K+ output tokens** (**+ 50K+ reasoning tokens**) offloaded across **260 completed delegated runs** (**733 total cascade attempts**).
-- **123 Antigravity turns saved** directly by the internal Layer 1+2 quality/review auto-fix micro-loop and the local gated memory bridge.
-- **40 transient provider failures absorbed transparently** via automatic failover and cooldowns (**15x** HTTP 429 rate limits, **24x** quota exhaustions, **1x** expired auth) without interrupting the main Antigravity session.
-- **~$8.92 total estimated external API cost** across ~33.7M offloaded tokens (`$4.61` Gemini Tier 1 + `$3.51` DeepSeek + `$0.80` Meta, blended with `$0` free-tier routes) - an estimated **>85-95% cost/quota reduction** compared to running full multi-file implementation/review loops on frontier models.
-- **0 LLM tokens ($0)** for the Layer 1 deterministic quality gate (`gitleaks` + linters + targeted tests).
+| Metric | Observed Result | Comparison / Notes |
+|--------|-----------------|--------------------|
+| **Antigravity Plan Quota Preserved** | **~383 agent turns** saved | `260` completed external delegated runs + `123` internal Layer 1+2 Bugbot/memory auto-fix turns kept out of native Antigravity quota |
+| **Offloaded Token Volume** | **33.43M input + 0.254M output + 0.050M reasoning** | Across `733` cascade attempts |
+| **Actual Blended External Spend** | **~$8.92** | `$4.61` Gemini Tier 1 + `$3.51` DeepSeek + `$0.80` Meta + `$0` free-tier routes |
+| **Gemini 4 Helium API Equiv. (Un-cached)** | **~$52.43** (`$1.50/1M` in, `$7.50/1M` out+reasoning) | **~$43.51 saved (~83% cost reduction)** |
+| **Gemini 4 Helium API Equiv. (70% Cached)** | **~$19.09** (`$0.5025/1M` blended input, `$0.075/1M` cached) | **~$10.17 saved (~53% cost reduction)** while preserving native Antigravity quota |
+| **Gemini 4 Neon API Equiv. (Un-cached)** | **~$104.85** (`$3.00/1M` in, `$15.00/1M` out+reasoning) | **~$95.93 saved (~91.5% cost reduction)** |
+| **Resilience & Failover** | **40 transient failures absorbed** | `15x` HTTP 429 rate limits, `24x` quota exhaustions, `1x` expired auth handled via automatic cascade cooldowns |
+| **Layer 1 Guardrails** | **$0 / 0 LLM tokens** | Deterministic `gitleaks` + linters + targeted tests before external review |
+
+## Installation & Releases
+
+- **Step-by-step setup:** Follow **[INSTALL.md](./INSTALL.md)** for full prerequisites, environment variable setup, and Antigravity registration.
+- **Zero-dependency installers:**
+  - **Windows (PowerShell):** `scripts/install.ps1` (`-InstallDir`, `-WithPlugins`, `-MergeMcp`)
+  - **macOS / Linux (Bash):** `scripts/install.sh` (`--install-dir`, `--with-plugins`, `--merge-mcp`)
+- **In-panel API Keys menu:** Open the `agyro` MCP App panel in Antigravity and use the **API Keys** menu for one-click links to every provider's key portal.
+- **Pre-packaged archives:** Download tagged releases from **[GitHub Releases (`v2.3.0`)](https://github.com/mackmind/agyro/releases/tag/v2.3.0)**.
 
 ## What's New in v2.3
 
-- **Bilingual EN / PL MCP App UI (`app.html`):** auto-detects the host/system locale and adds a manual `Auto / EN / PL` language override.
+- **Bilingual EN / PL MCP App UI (`app.html`):** Auto-detects the host/system locale and adds a manual `Auto / EN / PL` language override plus the in-panel **API Keys** portal menu.
 - **Portable config:** `${HERE}`, `${HOME}`, `${NODE}` interpolation in `models.json` and an optional `models.local.json` overlay.
 - **Cooldowns & housekeeping:** `model_unavailable` cooldown (HTTP 404 / retired models), persistent `cooldowns.json`, ledger cache, and `pruneOldRuns` cleanup of old run logs.
-- **Resilient REST streaming:** incremental SSE checkpoints, `AbortController` timeout/cancel, one 502/503 retry, and `supportedEfforts` passthrough.
-- **Budgets:** multi-provider monthly USD/PLN cost estimates for Gemini, Meta, and DeepSeek families.
+- **Resilient REST streaming:** Incremental SSE checkpoints, `AbortController` timeout/cancel, one 502/503 retry, and `supportedEfforts` passthrough.
+- **Budgets:** Multi-provider monthly USD/PLN cost estimates for Gemini, Meta, and DeepSeek families.
 - **Tooling & engines:** `test_active` (parallel probe of enabled routes), lightweight Freebuff handshake probe, and Dirac Gemini 4 Helium Tier 1.
 
 ## What's Inside
 
 ```text
 agyro/
+├── INSTALL.md                   # Step-by-step installation, env vars, and verification guide
+├── assets/                      # Project emblem icons (agyro-icon.png, agyro-icon.svg)
+├── scripts/
+│   ├── install.ps1              # Zero-dependency Windows PowerShell installer
+│   └── install.sh               # Zero-dependency macOS/Linux Bash installer
 ├── router/                      # Zero-dependency MCP stdio model router + MCP App GUI
 │   ├── server.mjs               # MCP server (delegate_smart_task, quality gate, diff review, usage)
 │   ├── config-loader.mjs        # Config loader, route selection, env sanitization, limit classifier
@@ -78,10 +145,10 @@ agyro/
 └── skills/                      # Core skills (quality-gate, shared-memory)
 ```
 
-## Quick Setup
+## Quick Setup & Environment Variables
 
-1. **Router config:** Copy `router/models.example.json` → `router/models.json` and fill in your local CLI paths (or keep only the REST routes you use).
-2. **Environment variables:** Set only the API keys for the providers you enable (never hardcode secrets):
+1. **Install & initialize config:** Run `.\scripts\install.ps1 -MergeMcp` (Windows) or `./scripts/install.sh --merge-mcp` (macOS/Linux), or follow **[INSTALL.md](./INSTALL.md)**.
+2. **Environment variables:** Set only the variables for providers and features you enable (never hardcode secrets):
 
 | Variable | Used by |
 |----------|---------|
@@ -94,7 +161,7 @@ agyro/
 | `SILICONFLOW_API_KEY` | Optional SiliconFlow REST |
 | `FREELLMAPI_API_KEY` | Optional local FreeLLMAPI daemon |
 | `SAFETY_READONLY_DIRS` | Optional comma-separated read-only directories for `safety-rules.mjs` |
-| `AGY_LOCALE` | Optional locale override for MCP App UI auto-detection (e.g. `en`, `pl`; falls back to `LC_ALL`, `LANG`, then system locale) |
+| `AGY_LOCALE` | Optional locale override for MCP App UI auto-detection (`en`, `pl`; falls back to `LC_ALL`, `LANG`, then system locale) |
 | `SMART_ROUTER_AGENTS_DIR` | Optional override for shared `~/.agents` directory |
 | `SMART_ROUTER_CONFIG` | Optional override path to `models.json` |
 | `MCP_TARGET_URL` | Upstream Streamable HTTP MCP endpoint (`env-http-bridge`) |
@@ -106,8 +173,8 @@ agyro/
 | `BRIGHTDATA_API_KEY` | Bright Data API token for `run-brightdata.mjs` |
 | `MNEMON_BIN` | Optional executable path override for `mnemon` |
 
-3. **Register in Antigravity:** Merge `configs/mcp_config.example.json` into `~/.gemini/config/mcp_config.json` and `hooks/hooks.example.json` into `~/.gemini/config/hooks.json`, replacing `<home>` with your user home directory.
-4. **Optional plugins:** Copy `plugins/harness-guardrails` and/or `plugins/freebuff-bridge` into `~/.gemini/config/plugins/`.
+3. **Register in Antigravity:** Use `-MergeMcp` / `--merge-mcp` in the installer, or merge `configs/mcp_config.example.json` into `~/.gemini/config/mcp_config.json` and `hooks/hooks.example.json` into `~/.gemini/config/hooks.json`, replacing `<home>` with your user home directory.
+4. **Optional plugins:** Pass `-WithPlugins` / `--with-plugins` to the installer, or copy `plugins/harness-guardrails` and/or `plugins/freebuff-bridge` into `~/.gemini/config/plugins/`.
 
 ## Verification & Tests
 

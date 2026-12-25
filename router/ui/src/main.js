@@ -1,6 +1,7 @@
 import { App, applyDocumentTheme, applyHostStyleVariables } from '@modelcontextprotocol/ext-apps';
 import { z } from 'zod';
 import { getStoredLang, setStoredLang, resolveLang, createT } from './i18n.js';
+import { agyroIconSvg } from './icon.js';
 
 const app = new App({ name: 'agyro', version: '2.3.0' }, {});
 const root = document.getElementById('root');
@@ -28,6 +29,7 @@ const S = {
   filter: 'all',
   pinned: null,
   adding: false,
+  showKeys: false,
   confirm: null,
   tests: {},
   notice: '',
@@ -268,6 +270,72 @@ function usageView() {
   return bar + kpis + rows + balHtml + geminiHtml;
 }
 
+const KEY_PROVIDERS = [
+  { nameKey: 'key_p_google_ai_name', noteKey: 'key_p_google_ai_note', env: 'GEMINI_API_KEY', engine: 'dirac', url: 'https://aistudio.google.com/apikey' },
+  { nameKey: 'key_p_google_dev_name', noteKey: 'key_p_google_dev_note', badgeKey: 'key_p_google_dev_badge', url: 'https://developers.google.com/program' },
+  { nameKey: 'key_p_deepseek_name', noteKey: 'key_p_deepseek_note', env: 'DEEPSEEK_API_KEY', url: 'https://platform.deepseek.com/api_keys' },
+  { nameKey: 'key_p_openrouter_name', noteKey: 'key_p_openrouter_note', env: 'OPENROUTER_API_KEY', url: 'https://openrouter.ai/settings/keys' },
+  { nameKey: 'key_p_meta_name', noteKey: 'key_p_meta_note', env: 'META_API_KEY', url: 'https://developers.meta.com/' },
+  { nameKey: 'key_p_opencode_name', noteKey: 'key_p_opencode_note', env: 'OPENCODE_API_KEY', engine: 'opencode', showBoth: true, url: 'https://opencode.ai/' },
+  { nameKey: 'key_p_siliconflow_name', noteKey: 'key_p_siliconflow_note', env: 'SILICONFLOW_API_KEY', url: 'https://cloud.siliconflow.com/account/ak' },
+  { nameKey: 'key_p_longcat_name', noteKey: 'key_p_longcat_note', env: 'LONGCAT_API_KEY', url: 'https://longcat.chat/platform' },
+  { nameKey: 'key_p_vibe_name', noteKey: 'key_p_vibe_note', engine: 'vibe', url: 'https://console.mistral.ai/api-keys' },
+  { nameKey: 'key_p_freebuff_name', noteKey: 'key_p_freebuff_note', engine: 'freebuff', url: 'https://codebuff.com/' },
+  { nameKey: 'key_p_commandcode_name', noteKey: 'key_p_commandcode_note', engine: 'commandcode', url: 'https://commandcode.ai/' },
+];
+
+function keyProviderBadgesHtml(st, p, t) {
+  const routes = st?.routes || [];
+  const engines = st?.enginesAvailable || {};
+  const pills = [];
+  if (p.env) {
+    const match = routes.find((r) => r.apiKeyEnv === p.env);
+    if (match) {
+      pills.push(`<span class="pill ${match.keySet ? 'ok' : 'bad'}">${esc(match.keySet ? t('key_set') : t('missing'))}</span>`);
+    } else if (p.engine && p.engine in engines && !p.showBoth) {
+      const ok = Boolean(engines[p.engine]);
+      pills.push(`<span class="pill ${ok ? 'ok' : 'bad'}">${esc(p.engine)} ${esc(ok ? t('ok_word') : t('missing'))}</span>`);
+    }
+  }
+  if (p.engine && (p.showBoth || !p.env) && p.engine in engines) {
+    const ok = Boolean(engines[p.engine]);
+    const label = p.showBoth ? `${p.engine} ${ok ? t('ok_word') : t('missing')}` : (ok ? t('ok_word') : t('missing'));
+    pills.push(`<span class="pill ${ok ? 'ok' : 'bad'}">${esc(label)}</span>`);
+  }
+  return pills.join('');
+}
+
+function keysPanelHtml(st, t = T) {
+  const cards = KEY_PROVIDERS.map((p) => {
+    const badgeText = p.badgeKey
+      ? t(p.badgeKey)
+      : (p.env && p.showBoth ? `${p.env} / ${t('keys_cli_badge')}` : (p.env || t('keys_cli_badge')));
+    const statusPills = keyProviderBadgesHtml(st, p, t);
+    return `<div class="key-card">
+      <div class="key-card-top">
+        <span class="key-card-title">${esc(t(p.nameKey))}</span>
+        <span class="sp"></span>
+        ${statusPills}
+      </div>
+      <div class="key-note">${esc(t(p.noteKey))}</div>
+      <div class="key-card-foot">
+        <span class="env-badge">${esc(badgeText)}</span>
+        <span class="sp"></span>
+        <button data-act="openurl" data-url="${esc(p.url)}">${esc(t('keys_open'))}</button>
+      </div>
+    </div>`;
+  }).join('');
+  return `<div class="keys-drawer">
+    <div class="keys-head">
+      <strong>${esc(t('keys_title'))}</strong>
+      <span class="sp"></span>
+      <button data-act="togglekeys">${esc(t('keys_close'))}</button>
+    </div>
+    <div class="keys-sub">${esc(t('keys_subtitle'))}</div>
+    <div class="keys-grid">${cards}</div>
+  </div>`;
+}
+
 function formHtml() {
   const f = S.form;
   const rest = f.type === 'openai_chat';
@@ -335,7 +403,7 @@ function render() {
 
   root.innerHTML = `
     <div class="top">
-      <h1>agyro</h1>
+      <span class="brand">${agyroIconSvg(22)}<h1>agyro</h1></span>
       ${enginePills}
       <span class="pill">${esc(T('enabled_count', { a: enabled, b: st.routes.length }))}</span>
       ${savedPill}
@@ -345,8 +413,10 @@ function render() {
       <button data-act="refresh" ${d}>↻ ${esc(T('refresh'))}</button>
       <button data-act="test_active" ${d}>⚡ ${esc(T('test_active'))}</button>
       <button data-act="toggleadd" ${d}>${esc(T('add'))}</button>
+      <button class="${S.showKeys ? 'primary' : ''}" data-act="togglekeys" aria-expanded="${S.showKeys}">${esc(T('keys_btn'))}</button>
       <button data-act="openfile">${esc(T('open_models'))}</button>
     </div>
+    ${S.showKeys ? keysPanelHtml(st, T) : ''}
     ${authBanner}${modelBanner}
     ${activeBanner(st.activeTasks)}
     ${recentSection(st.recentRuns)}
@@ -391,6 +461,27 @@ async function openFile() {
   }
 }
 
+async function openExternalUrl(url) {
+  if (typeof url !== 'string' || !/^https:\/\//i.test(url)) {
+    S.error = true;
+    S.notice = T('invalidUrl');
+    render();
+    return;
+  }
+  try {
+    const res = await app.openLink({ url });
+    if (res?.isError) {
+      S.error = false;
+      S.notice = T('openUrlFallback', url);
+      render();
+    }
+  } catch {
+    S.error = false;
+    S.notice = T('openUrlFallback', url);
+    render();
+  }
+}
+
 async function setPin(id) {
   try {
     await app.updateModelContext({ content: id ? [{ type: 'text', text: T('pin_model_ctx', { id }) }] : [] });
@@ -432,6 +523,8 @@ root.addEventListener('click', async (e) => {
   switch (b.dataset.act) {
     case 'refresh': return act({ action: 'refresh' });
     case 'toggleadd': S.adding = !S.adding; return render();
+    case 'togglekeys': S.showKeys = !S.showKeys; return render();
+    case 'openurl': return openExternalUrl(b.dataset.url);
     case 'togglerecent': S.showRecent = !S.showRecent; return render();
     case 'openfile': return openFile();
     case 'tab':
