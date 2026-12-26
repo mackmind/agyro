@@ -609,7 +609,7 @@ export async function fetchExternalBalances({ force = false, opencodeBin = null 
           r = fb;
           d = fb.data.data;
         } else {
-          out.providers.siliconflow = { ok: false, error: 'endpoint salda nieobsługiwany' };
+          out.providers.siliconflow = { ok: false, error: r.status === 410 ? 'balance endpoint deprecated (HTTP 410)' : 'balance endpoint unavailable' };
           return;
         }
       }

@@ -130,9 +130,11 @@ flowchart LR
   - **Windows (PowerShell):** `scripts/install.ps1` (`-InstallDir`, `-WithPlugins`, `-MergeMcp`)
   - **macOS / Linux (Bash):** `scripts/install.sh` (`--install-dir`, `--with-plugins`, `--merge-mcp`)
 - **In-panel API Keys menu:** Open the `agyro` MCP App panel in Antigravity and use the **API Keys** menu for one-click links to every provider's key portal.
-- **Pre-packaged archives:** Download tagged releases from **[GitHub Releases (`v2.4.0`)](https://github.com/mackmind/agyro/releases/tag/v2.4.0)**.
+- **Pre-packaged archives:** Download tagged releases from **[GitHub Releases (`v2.4.1`)](https://github.com/mackmind/agyro/releases/tag/v2.4.1)**.
 
 ## What's New in v2.4
+
+- **Proactive limits (v2.4.1):** HTTP `200` `remaining=0` proactive cooldowns, non-blocking pre-flight balance gating (DeepSeek / SiliconFlow / OpenRouter), OpenRouter `:free` rolling RPM/RPD guardrail (`20 RPM`, `50 RPD` auto-raised to `1000 RPD` at `$10+` credits), and clean SiliconFlow `HTTP 410` deprecation reporting.
 
 - **Self-describing capabilities (`get_router_capabilities` + `agyro://capabilities`):** Returns live route health, active cooldowns, `planLimits` headroom, and task-to-route recommendations (`proMode`: `active` / `partial` / `standalone`).
 - **Health-aware pre-flight routing:** Skips unset REST keys and unavailable ACP engines, and automatically demotes routes with `3+` consecutive failures or `< 25%` 24h OK rate (`>= 4` calls).
