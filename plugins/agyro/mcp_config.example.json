@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "router": {
+      "command": "node",
+      "args": [
+        "<home>/.gemini/antigravity/mcp-servers/agyro/server.mjs"
+      ],
+      "env": {
+        "AGYRO_CONFIG": "<home>/.gemini/antigravity/mcp-servers/agyro/models.json"
+      }
+    }
+  }
+}

@@ -137,16 +137,27 @@ else
 fi
 
 # 6. Optional plugins copy (never touches ~/.gemini/config/config.json)
+INSTALL_DIR_FORWARD="${RESOLVED_INSTALL_DIR//\\//}"
+SERVER_FORWARD="${INSTALL_DIR_FORWARD}/server.mjs"
+MODELS_FORWARD="${INSTALL_DIR_FORWARD}/models.json"
 GEMINI_CONFIG_DIR="${HOME}/.gemini/config"
 if [ "${WITH_PLUGINS}" -eq 1 ]; then
   PLUGINS_TARGET_DIR="${GEMINI_CONFIG_DIR}/plugins"
   mkdir -p "${PLUGINS_TARGET_DIR}"
-  for plugin_name in harness-guardrails freebuff-bridge; do
+  for plugin_name in agyro harness-guardrails freebuff-bridge; do
     SRC_PLUGIN="${REPO_ROOT}/plugins/${plugin_name}"
     DST_PLUGIN="${PLUGINS_TARGET_DIR}/${plugin_name}"
     if [ -d "${SRC_PLUGIN}" ]; then
       rm -rf "${DST_PLUGIN}"
       cp -R "${SRC_PLUGIN}" "${DST_PLUGIN}"
+      if [ "${plugin_name}" = "agyro" ]; then
+        node -e '
+const fs = require("node:fs");
+const [dst, srv, cfg] = process.argv.slice(1);
+const json = { mcpServers: { router: { command: "node", args: [srv], env: { AGYRO_CONFIG: cfg } } } };
+fs.writeFileSync(dst, JSON.stringify(json, null, 2) + "\n", "utf8");
+' "${DST_PLUGIN}/mcp_config.json" "${SERVER_FORWARD}" "${MODELS_FORWARD}"
+      fi
       echo "[agyro] Installed plugin: ${DST_PLUGIN}"
     else
       echo "[agyro] Warning: Plugin directory not found: ${SRC_PLUGIN}" >&2
@@ -155,9 +166,6 @@ if [ "${WITH_PLUGINS}" -eq 1 ]; then
 fi
 
 # 7. Forward-slash paths for mcp_config.json
-INSTALL_DIR_FORWARD="${RESOLVED_INSTALL_DIR//\\//}"
-SERVER_FORWARD="${INSTALL_DIR_FORWARD}/server.mjs"
-MODELS_FORWARD="${INSTALL_DIR_FORWARD}/models.json"
 
 # 8. Optional safe merge into ~/.gemini/config/mcp_config.json using node (zero external deps)
 if [ "${MERGE_MCP}" -eq 1 ]; then

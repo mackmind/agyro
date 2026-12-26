@@ -1,0 +1,18 @@
+{
+  "name": "agyro",
+  "displayName": "agyro",
+  "version": "2.4.1",
+  "description": "Drive a multi-provider agent team directly from Antigravity, making the best use of your Gemini Plan while ensuring full ToS compliance.",
+  "logo": "assets/logo.svg",
+  "author": {
+    "name": "mackmind",
+    "url": "https://github.com/mackmind"
+  },
+  "homepage": "https://github.com/mackmind/agyro",
+  "repository": "https://github.com/mackmind/agyro",
+  "suggestedPrompts": [
+    "Check agyro capabilities and live plan headroom before delegating",
+    "Open the agyro router panel to inspect active routes and limits",
+    "Delegate a multi-file refactor using the optimal healthy coder route"
+  ]
+}

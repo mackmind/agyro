@@ -120,16 +120,31 @@ if (-not (Test-Path -LiteralPath $TargetModels)) {
 }
 
 # 6. Optional plugins copy (never touches ~/.gemini/config/config.json)
+$InstallDirForward = $ResolvedInstallDir.Replace('\', '/')
+$ServerForward = "$InstallDirForward/server.mjs"
+$ModelsForward = "$InstallDirForward/models.json"
 $GeminiConfigDir = Join-Path $HOME '.gemini/config'
 if ($WithPlugins) {
     $PluginsTargetDir = Join-Path $GeminiConfigDir 'plugins'
     New-Item -ItemType Directory -Force -Path $PluginsTargetDir | Out-Null
-    foreach ($pluginName in @('harness-guardrails', 'freebuff-bridge')) {
+    foreach ($pluginName in @('agyro', 'harness-guardrails', 'freebuff-bridge')) {
         $srcPlugin = Join-Path (Join-Path $RepoRoot 'plugins') $pluginName
         $dstPlugin = Join-Path $PluginsTargetDir $pluginName
         if (Test-Path -LiteralPath $srcPlugin) {
             New-Item -ItemType Directory -Force -Path $dstPlugin | Out-Null
             Copy-Item -Path (Join-Path $srcPlugin '*') -Destination $dstPlugin -Recurse -Force
+            if ($pluginName -eq 'agyro') {
+                $pluginMcp = @{
+                    mcpServers = @{
+                        router = @{
+                            command = 'node'
+                            args    = @($ServerForward)
+                            env     = @{ AGYRO_CONFIG = $ModelsForward }
+                        }
+                    }
+                } | ConvertTo-Json -Depth 5
+                Set-Content -LiteralPath (Join-Path $dstPlugin 'mcp_config.json') -Value $pluginMcp -Encoding UTF8
+            }
             Write-Host "[agyro] Installed plugin: $dstPlugin"
         } else {
             Write-Warning "Plugin directory not found: $srcPlugin"
@@ -138,9 +153,6 @@ if ($WithPlugins) {
 }
 
 # 7. Prepare forward-slash paths for mcp_config.json
-$InstallDirForward = $ResolvedInstallDir.Replace('\', '/')
-$ServerForward = "$InstallDirForward/server.mjs"
-$ModelsForward = "$InstallDirForward/models.json"
 
 $SnippetObj = @{
     mcpServers = @{
