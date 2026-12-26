@@ -141,6 +141,111 @@ export function getAllCooldowns() {
   return out;
 }
 
+export function parseResetDelaySec(headers, now = Date.now()) {
+  if (!headers || typeof headers !== 'object') return null;
+  const tsNow = Number.isFinite(Number(now)) ? Number(now) : Date.now();
+  const candidates = ['retry-after', 'x-ratelimit-reset-requests', 'x-ratelimit-reset', 'ratelimit-reset'];
+
+  const lookup = (name) => {
+    if (headers[name] !== undefined) return headers[name];
+    for (const [k, v] of Object.entries(headers)) {
+      if (String(k).toLowerCase() === name) return v;
+    }
+    return undefined;
+  };
+
+  const parseValue = (raw) => {
+    if (raw === undefined || raw === null) return null;
+    const s = String(raw).trim();
+    if (!s) return null;
+
+    if (/^\d+(?:\.\d+)?$/.test(s)) {
+      const n = Number(s);
+      if (!Number.isFinite(n)) return null;
+      let sec;
+      if (n >= 1e12) sec = (n - tsNow) / 1000;
+      else if (n >= 1e9) sec = n - tsNow / 1000;
+      else sec = n;
+      return Math.min(300, Math.max(5, Math.ceil(sec)));
+    }
+
+    const durRe = /\s*(\d+(?:\.\d+)?)\s*(ms|h|m|s)\s*/gi;
+    let totalSec = 0;
+    let matchedLen = 0;
+    let m;
+    while ((m = durRe.exec(s)) !== null) {
+      if (m.index !== matchedLen) { matchedLen = -1; break; }
+      matchedLen = durRe.lastIndex;
+      const val = Number(m[1]);
+      if (!Number.isFinite(val)) { matchedLen = -1; break; }
+      const unit = m[2].toLowerCase();
+      if (unit === 'h') totalSec += val * 3600;
+      else if (unit === 'm') totalSec += val * 60;
+      else if (unit === 's') totalSec += val;
+      else if (unit === 'ms') totalSec += val / 1000;
+    }
+    if (matchedLen === s.length && matchedLen > 0) {
+      return Math.min(300, Math.max(5, Math.ceil(totalSec)));
+    }
+
+    const parsedDate = Date.parse(s);
+    if (Number.isFinite(parsedDate)) {
+      const sec = (parsedDate - tsNow) / 1000;
+      return Math.min(300, Math.max(5, Math.ceil(sec)));
+    }
+
+    return null;
+  };
+
+  for (const name of candidates) {
+    const val = lookup(name);
+    const parsed = parseValue(val);
+    if (parsed !== null) return parsed;
+  }
+  return null;
+}
+
+export function getCachedExternalBalances() {
+  if (balanceCache.data && Date.now() - balanceCache.fetchedAt < BALANCE_CACHE_TTL_MS) {
+    return { ...balanceCache.data, cached: true };
+  }
+  return null;
+}
+
+export function computeExhaustedProviders(balances, guardrails = null) {
+  const out = {};
+  const ds = balances?.providers?.deepseek;
+  if (ds?.ok && ds.isAvailable === false) {
+    out.deepseek = 'DeepSeek API reports isAvailable=false';
+  }
+  const sf = balances?.providers?.siliconflow;
+  if (sf?.ok) {
+    const rawBal = sf.totalBalance ?? sf.balance;
+    if (rawBal !== null && rawBal !== undefined && String(rawBal).trim() !== '') {
+      const numBal = Number(rawBal);
+      if (Number.isFinite(numBal) && numBal <= 0) {
+        out.siliconflow = `SiliconFlow balance exhausted (${rawBal})`;
+      }
+    }
+  }
+  const or = balances?.providers?.openrouter;
+  if (or?.ok) {
+    const keyExhausted = typeof or.limitRemaining === 'number' && or.limitRemaining <= 0;
+    if (keyExhausted) {
+      out.openrouter_key_exhausted = `OpenRouter key limit remaining=${or.limitRemaining}`;
+    }
+    if (keyExhausted || (typeof or.remainingCredits === 'number' && or.remainingCredits <= 0 && !or.isFreeTier)) {
+      out.openrouter_paid = keyExhausted
+        ? `OpenRouter key limit remaining=${or.limitRemaining}`
+        : `OpenRouter credits exhausted (remainingCredits=${or.remainingCredits})`;
+    }
+  }
+  if (guardrails?.openrouterFree?.blocked === true) {
+    out.openrouter_free = `OpenRouter :free guardrail blocked (${guardrails.openrouterFree.blockedBy || 'limit'})`;
+  }
+  return out;
+}
+
 export function recordUsageEvent(ev = {}, { ledgerPath = getLedgerPath(), skipCooldown = false } = {}) {
   const now = Date.now();
   const entry = {
@@ -176,12 +281,28 @@ export function recordUsageEvent(ev = {}, { ledgerPath = getLedgerPath(), skipCo
     cdPath = cooldownsPathForLedger(ledgerPath);
     ensureCooldownsPathLoaded(cdPath);
     if (entry.status === 'ok') {
-      if (cooldowns.delete(entry.routeId)) cdMutated = true;
+      const rlHeaders = entry.rateLimitHeaders;
+      const isExplicitZero = rlHeaders && ['x-ratelimit-remaining-requests', 'ratelimit-remaining', 'x-ratelimit-remaining-tokens'].some((k) => {
+        const raw = rlHeaders[k];
+        return raw != null && String(raw).trim() !== '' && Number(raw) === 0;
+      });
+      if (isExplicitZero) {
+        const delaySec = parseResetDelaySec(rlHeaders, now) || 30;
+        cooldowns.set(entry.routeId, {
+          kind: 'rate_limit_proactive',
+          untilMs: now + delaySec * 1000,
+          reason: 'Proactive cooldown: rate-limit remaining=0 on HTTP 200',
+          updatedAt: entry.ts,
+        });
+        cdMutated = true;
+      } else if (cooldowns.delete(entry.routeId)) {
+        cdMutated = true;
+      }
     } else if (entry.limitKind === 'rate_limit') {
-      const retrySec = Number(entry.rateLimitHeaders?.['retry-after']) || 60;
+      const retrySec = parseResetDelaySec(entry.rateLimitHeaders, now) || 60;
       cooldowns.set(entry.routeId, {
         kind: 'rate_limit',
-        untilMs: now + Math.min(300, Math.max(15, retrySec)) * 1000,
+        untilMs: now + retrySec * 1000,
         reason: 'HTTP 429 / rate limit',
         updatedAt: entry.ts,
       });
@@ -438,9 +559,11 @@ export async function fetchExternalBalances({ force = false, opencodeBin = null 
         out.providers.openrouter = {
           ok: true,
           usage: d.usage ?? null,
+          usageDaily: d.usage_daily ?? null,
           limit: d.limit ?? null,
           limitRemaining: d.limit_remaining ?? null,
           isFreeTier: Boolean(d.is_free_tier),
+          rateLimit: d.rate_limit ?? null,
           totalCredits,
           totalUsage,
           remainingCredits,

@@ -10,7 +10,16 @@ import { EventEmitter } from 'node:events';
 import { fileURLToPath } from 'node:url';
 
 import { loadConfig, selectRoutes } from '../config-loader.mjs';
-import { recordUsageEvent, readLedgerEntries, computeRouteHealthMap } from '../usage-tracker.mjs';
+import {
+  recordUsageEvent,
+  readLedgerEntries,
+  computeRouteHealthMap,
+  parseResetDelaySec,
+  getRouteCooldown,
+  clearAllCooldowns,
+  computeExhaustedProviders,
+} from '../usage-tracker.mjs';
+import { callRest } from '../rest-client.mjs';
 import {
   DEFAULT_PLAN_LIMITS,
   getPlanLimits,
@@ -701,6 +710,251 @@ test('ToS: runGeminiCliReadonly strips ANTIGRAVITY_*/GOOGLE_APPLICATION_CREDENTI
       assert.equal(blocked.status, 'blocked');
       assert.equal(spawnCalls, 0, 'blocked guardrail must prevent spawning gemini CLI');
     });
+  } finally {
+    rmTmp(tmp);
+  }
+});
+
+test('v2.4.1 rate-limit headers: parseResetDelaySec, callRest capture & proactive cooldown on HTTP 200 remaining=0', async () => {
+  const now = 1_760_000_000_000;
+  assert.equal(parseResetDelaySec({ 'retry-after': '45' }, now), 45);
+  assert.equal(parseResetDelaySec({ 'x-ratelimit-reset-requests': '1m15s' }, now), 75);
+  assert.equal(parseResetDelaySec({ 'x-ratelimit-reset': '500ms' }, now), 5); // clamped [5, 300]
+  assert.equal(parseResetDelaySec({ 'ratelimit-reset': '9999' }, now), 300); // clamped [5, 300]
+  assert.equal(parseResetDelaySec({ 'x-ratelimit-reset': String(Math.floor(now / 1000) + 42) }, now), 42);
+  assert.equal(parseResetDelaySec({ 'ratelimit-reset': String(now + 88_000) }, now), 88);
+  assert.equal(parseResetDelaySec({ 'retry-after': new Date(now + 37_000).toUTCString() }, now), 37);
+  assert.equal(parseResetDelaySec({ 'retry-after': 'garbage-value' }, now), null);
+  assert.equal(parseResetDelaySec(null, now), null);
+
+  const tmp = mkTmp('agyro-proactive-rl-');
+  const ledgerPath = path.join(tmp, 'usage-ledger.jsonl');
+  const cooldownsPath = path.join(tmp, 'cooldowns.json');
+
+  const server = http.createServer((req, res) => {
+    res.writeHead(200, {
+      'content-type': 'application/json',
+      'x-ratelimit-remaining-requests': '0',
+      'x-ratelimit-reset': '25',
+      'ratelimit-remaining': '0',
+      'ratelimit-reset': '25',
+      'ratelimit-limit': '60',
+    });
+    res.end(JSON.stringify({ choices: [{ message: { content: 'ok-header-test' } }] }));
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+
+  try {
+    await withEnv({ AGYRO_TEST_RL_KEY: 'test-rl-key', AGYRO_COOLDOWNS: cooldownsPath }, async () => {
+      const r = await callRest({
+        route: { baseUrl, apiKeyEnv: 'AGYRO_TEST_RL_KEY', model: 'm' },
+        task: 'hi',
+        cwd: tmp,
+        filePaths: [],
+      });
+      assert.equal(r.ok, true);
+      assert.equal(r.rateLimitHeaders['x-ratelimit-reset'], '25');
+      assert.equal(r.rateLimitHeaders['ratelimit-remaining'], '0');
+      assert.equal(r.rateLimitHeaders['ratelimit-reset'], '25');
+      assert.equal(r.rateLimitHeaders['ratelimit-limit'], '60');
+
+      clearAllCooldowns();
+      recordUsageEvent({
+        kind: 'delegate',
+        routeId: 'rest-test-rl',
+        engine: 'rest',
+        model: 'm',
+        status: 'ok',
+        rateLimitHeaders: r.rateLimitHeaders,
+      }, { ledgerPath });
+      const cd = getRouteCooldown('rest-test-rl');
+      assert.ok(cd, 'proactive cooldown must be set on HTTP 200 with remaining=0');
+      assert.equal(cd.kind, 'rate_limit_proactive');
+      assert.match(cd.reason, /remaining=0/);
+      assert.ok(cd.remainingSec >= 20 && cd.remainingSec <= 30, `expected ~25s, got ${cd.remainingSec}`);
+
+      // Next OK call with remaining > 0 clears the proactive cooldown
+      recordUsageEvent({
+        kind: 'delegate',
+        routeId: 'rest-test-rl',
+        engine: 'rest',
+        model: 'm',
+        status: 'ok',
+        rateLimitHeaders: { 'x-ratelimit-remaining-requests': '5' },
+      }, { ledgerPath });
+      assert.equal(getRouteCooldown('rest-test-rl'), null);
+
+      // 429 rate_limit uses parseResetDelaySec (e.g. 12s)
+      recordUsageEvent({
+        kind: 'delegate',
+        routeId: 'rest-test-rl',
+        engine: 'rest',
+        model: 'm',
+        status: 'error',
+        limitKind: 'rate_limit',
+        rateLimitHeaders: { 'x-ratelimit-reset': '12s' },
+      }, { ledgerPath });
+      const cd429 = getRouteCooldown('rest-test-rl');
+      assert.equal(cd429.kind, 'rate_limit');
+      assert.ok(cd429.remainingSec >= 10 && cd429.remainingSec <= 13, `expected ~12s, got ${cd429.remainingSec}`);
+    });
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    rmTmp(tmp);
+  }
+});
+
+test('v2.4.1 OpenRouter :free guardrails: 20 RPM & 50/day default, auto-raised to 1000/day when totalCredits >= 10', () => {
+  const tmp = mkTmp('agyro-or-free-');
+  const ledgerPath = path.join(tmp, 'usage-ledger.jsonl');
+  try {
+    const now = Date.now();
+    const entries = [];
+    // 20 calls within last 60s -> hits RPM=20 limit
+    for (let i = 0; i < 20; i++) {
+      entries.push({
+        ts: new Date(now - i * 1000).toISOString(),
+        kind: 'delegate',
+        routeId: 'rest-openrouter-nemotron-3.5-lightning-free',
+        engine: 'rest',
+        model: 'nvidia/nemotron-3.5-lightning:free',
+        status: 'ok',
+      });
+    }
+    // Plus a non-OpenRouter free event that must NOT be counted
+    entries.push({
+      ts: new Date(now - 500).toISOString(),
+      kind: 'delegate',
+      routeId: 'opencode-hy4-flash-free',
+      engine: 'opencode',
+      model: 'opencode/hy4-flash-free',
+      status: 'ok',
+    });
+    writeLines(ledgerPath, entries);
+
+    let st = computePlanGuardrailsStatus(FIXTURE, { ledgerPath, now });
+    assert.equal(st.openrouterFree.used1m, 20);
+    assert.equal(st.openrouterFree.rpmLimit, 20);
+    assert.equal(st.openrouterFree.remaining1m, 0);
+    assert.equal(st.openrouterFree.used24h, 20);
+    assert.equal(st.openrouterFree.dailyLimit, 50);
+    assert.equal(st.openrouterFree.blocked, true);
+    assert.equal(st.openrouterFree.blockedBy, 'rpm');
+    let allow = checkGuardrailAllow('openrouterFree', FIXTURE, { ledgerPath, now });
+    assert.equal(allow.allowed, false);
+    assert.equal(allow.status, 'blocked');
+
+    // Spread 50 calls across 24h (outside 60s window) -> hits default 50/day RPD
+    const dailyEntries = [];
+    for (let i = 0; i < 50; i++) {
+      dailyEntries.push({
+        ts: new Date(now - (120 + i * 60) * 1000).toISOString(),
+        kind: 'delegate',
+        routeId: 'acp-openrouter-free',
+        engine: 'commandcode',
+        model: 'openrouter-byok/openrouter/free',
+        status: 'ok',
+      });
+    }
+    writeLines(ledgerPath, dailyEntries);
+
+    st = computePlanGuardrailsStatus(FIXTURE, { ledgerPath, now });
+    assert.equal(st.openrouterFree.used1m, 0);
+    assert.equal(st.openrouterFree.used24h, 50);
+    assert.equal(st.openrouterFree.dailyLimit, 50);
+    assert.equal(st.openrouterFree.blocked, true);
+    assert.equal(st.openrouterFree.blockedBy, 'daily');
+
+    // With OpenRouter totalCredits >= 10, effectiveDailyLimit auto-raises to 1000
+    const paidAccountBalances = { providers: { openrouter: { ok: true, totalCredits: 12.5, remainingCredits: 10.0 } } };
+    st = computePlanGuardrailsStatus(FIXTURE, { ledgerPath, now, externalBalances: paidAccountBalances });
+    assert.equal(st.openrouterFree.dailyLimit, 1000);
+    assert.equal(st.openrouterFree.remaining24h, 950);
+    assert.equal(st.openrouterFree.blocked, false);
+    assert.equal(st.openrouterFree.blockedBy, null);
+    allow = checkGuardrailAllow('openrouterFree', FIXTURE, { ledgerPath, now, externalBalances: paidAccountBalances });
+    assert.equal(allow.allowed, true);
+    assert.equal(allow.status, 'ok');
+    assert.equal(allow.headroom, 20);
+  } finally {
+    rmTmp(tmp);
+  }
+});
+
+test('v2.4.1 computeExhaustedProviders + selectRoutes({ exhaustedProviders }) + capabilities providerLimits', () => {
+  const balances = {
+    fetchedAt: '2026-12-26T00:00:00.000Z',
+    providers: {
+      deepseek: { ok: true, isAvailable: false, balances: [{ currency: 'USD', total: '0.00' }] },
+      siliconflow: { ok: true, balance: '0', totalBalance: '0.00' },
+      openrouter: { ok: true, limitRemaining: 0, remainingCredits: 0, totalCredits: 5, isFreeTier: false },
+    },
+  };
+  const guardrails = { openrouterFree: { blocked: true, blockedBy: 'daily', used1m: 0, rpmLimit: 20, used24h: 50, dailyLimit: 50, pct: 100 } };
+
+  const exhausted = computeExhaustedProviders(balances, guardrails);
+  assert.ok(exhausted.deepseek);
+  assert.ok(exhausted.siliconflow);
+  assert.ok(exhausted.openrouter_key_exhausted);
+  assert.ok(exhausted.openrouter_paid);
+  assert.ok(exhausted.openrouter_free);
+
+  // Also test openrouter_paid when limitRemaining is null but remainingCredits <= 0 & !isFreeTier
+  const paidOnlyExhausted = computeExhaustedProviders({
+    providers: { openrouter: { ok: true, limitRemaining: null, remainingCredits: 0, isFreeTier: false } },
+  }, { openrouterFree: { blocked: false } });
+  assert.equal(paidOnlyExhausted.openrouter_key_exhausted, undefined);
+  assert.ok(paidOnlyExhausted.openrouter_paid);
+  assert.equal(paidOnlyExhausted.openrouter_free, undefined);
+
+  const cfg = {
+    acp: {},
+    cascade: [
+      { id: 'rest-deepseek-v4.1-flash', enabled: true, type: 'openai_chat', baseUrl: 'https://api.deepseek.com/v1', apiKeyEnv: 'DEEPSEEK_API_KEY', model: 'deepseek-flash' },
+      { id: 'acp-deepseek-v4.1-flash', enabled: true, type: 'acp', model: 'deepseek-direct/deepseek-flash' },
+      { id: 'opencode-deepseek-v4.1-flash-free', enabled: true, type: 'acp', engine: 'opencode', model: 'opencode/deepseek-v4.1-flash-free' },
+      { id: 'perch-deepseek-v4.1-flash', enabled: true, type: 'acp', engine: 'perch', model: 'deepseek-v4.1-flash-1017' },
+      { id: 'rest-siliconflow-deepseek-v4.1-flash', enabled: true, type: 'openai_chat', baseUrl: 'https://api.siliconflow.com/v1', apiKeyEnv: 'SILICONFLOW_API_KEY', model: 'deepseek-ai/DeepSeek-V4.1-Flash' },
+      { id: 'rest-openrouter-free', enabled: true, type: 'openai_chat', baseUrl: 'https://openrouter.ai/api/v1', apiKeyEnv: 'OPENROUTER_API_KEY', model: 'openrouter/free' },
+      { id: 'rest-openrouter-paid', enabled: true, type: 'openai_chat', baseUrl: 'https://openrouter.ai/api/v1', apiKeyEnv: 'OPENROUTER_API_KEY', model: 'anthropic/claude-3.5-sonnet' },
+      { id: 'acp-openrouter-free', enabled: true, type: 'acp', model: 'openrouter-byok/openrouter/free' },
+    ],
+    tiers: {},
+  };
+
+  // Without exhaustedProviders -> all 8 routes kept
+  assert.equal(selectRoutes(cfg).length, 8);
+
+  // With exhaustedProviders -> skips direct DeepSeek, SiliconFlow, and OpenRouter, preserves OpenCode & Perch DeepSeek
+  const filtered = selectRoutes(cfg, { exhaustedProviders: exhausted }).map((r) => r.id);
+  assert.deepEqual(filtered, ['opencode-deepseek-v4.1-flash-free', 'perch-deepseek-v4.1-flash']);
+
+  // Selective openrouter_paid only keeps :free OpenRouter routes
+  const paidOnlyFiltered = selectRoutes(cfg, { exhaustedProviders: paidOnlyExhausted }).map((r) => r.id);
+  assert.ok(paidOnlyFiltered.includes('rest-openrouter-free'));
+  assert.ok(paidOnlyFiltered.includes('acp-openrouter-free'));
+  assert.equal(paidOnlyFiltered.includes('rest-openrouter-paid'), false);
+
+  // Explicit preferredModel bypasses exhaustedProviders gating
+  const preferred = selectRoutes(cfg, { preferredModel: 'rest-deepseek-v4.1-flash', strict: true, exhaustedProviders: exhausted });
+  assert.deepEqual(preferred.map((r) => r.id), ['rest-deepseek-v4.1-flash']);
+
+  // buildCapabilitiesReport includes providerLimits JSON & Markdown summary
+  const tmp = mkTmp('agyro-caps-pl-');
+  const ledgerPath = path.join(tmp, 'usage-ledger.jsonl');
+  try {
+    const rep = buildCapabilitiesReport(FIXTURE, { ledgerPath, externalBalances: balances });
+    assert.ok(rep.providerLimits);
+    assert.equal(rep.providerLimits.deepseek.isAvailable, false);
+    assert.equal(rep.providerLimits.siliconflow.totalBalance, '0.00');
+    assert.equal(rep.providerLimits.openrouter.credits.remainingCredits, 0);
+    assert.equal(rep.providerLimits.openrouter.free.rpmLimit, 20);
+    assert.ok(rep.providerLimits.exhaustedProviders.deepseek);
+    assert.match(rep.markdown, /## Provider limits/);
+    assert.match(rep.markdown, /DeepSeek/);
+    assert.match(rep.markdown, /OpenRouter/);
+    assert.match(rep.markdown, /SiliconFlow/);
   } finally {
     rmTmp(tmp);
   }

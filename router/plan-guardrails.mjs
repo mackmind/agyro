@@ -14,6 +14,7 @@ export const DEFAULT_PLAN_LIMITS = {
   colabPro: { enabled: true, monthlyLimitCcu: 180, warnAtPct: 80, softBlockAtPct: 100 },
   geminiBatch: { enabled: true, discountFactor: 0.5 },
   geminiCache: { enabled: true, defaultTtlSeconds: 1800, maxTtlSeconds: 7200 },
+  openrouterFree: { enabled: true, rpmLimit: 20, dailyLimit: 50, warnAtPct: 80, softBlockAtPct: 100 },
 };
 
 function isPlainObject(v) {
@@ -105,11 +106,19 @@ function isBatchEvent(ev) {
   return kind === 'gemini_batch' || engine === 'gemini-batch';
 }
 
-export function computePlanGuardrailsStatus(cfg, { ledgerPath, now = Date.now() } = {}) {
+function isOpenRouterFreeEvent(ev) {
+  if (!ev || typeof ev !== 'object') return false;
+  const hay = `${ev.routeId || ''} ${ev.model || ''} ${ev.engine || ''}`.toLowerCase();
+  if (!hay.includes('openrouter')) return false;
+  return hay.includes(':free') || hay.includes('openrouter/free') || hay.includes('-free');
+}
+
+export function computePlanGuardrailsStatus(cfg, { ledgerPath, now = Date.now(), externalBalances = null } = {}) {
   const limits = getPlanLimits(cfg);
   const entries = readLedgerEntries(ledgerPath);
   const tsNow = num(now, Date.now());
   const { monthKey, monthStart, monthEnd } = monthBounds(tsNow);
+  const minCutoff = tsNow - 60 * 1000;
   const dayCutoff = tsNow - 24 * 3600 * 1000;
   const batchDiscount = num(limits.geminiBatch.discountFactor, 0.5);
 
@@ -117,6 +126,8 @@ export function computePlanGuardrailsStatus(cfg, { ledgerPath, now = Date.now() 
   let creditsCalls = 0;
   let geminiCli24h = 0;
   let colabCcu = 0;
+  let orFree1m = 0;
+  let orFree24h = 0;
 
   for (const ev of entries) {
     if (!ev || typeof ev !== 'object') continue;
@@ -135,6 +146,11 @@ export function computePlanGuardrailsStatus(cfg, { ledgerPath, now = Date.now() 
 
     if (inMonth && String(ev.kind || '').toLowerCase() === 'colab_ccu') {
       colabCcu += Math.max(0, num(ev.ccuUsed));
+    }
+
+    if (tsMs <= tsNow && isOpenRouterFreeEvent(ev)) {
+      if (tsMs >= minCutoff) orFree1m++;
+      if (tsMs >= dayCutoff) orFree24h++;
     }
   }
 
@@ -191,7 +207,37 @@ export function computePlanGuardrailsStatus(cfg, { ledgerPath, now = Date.now() 
     enabled: colabEnabled,
   };
 
-  return { monthKey, googleCredits, geminiCli, colabPro };
+  // --- openrouterFree (rolling 60s RPM & rolling 24h RPD) ----------------
+  const orf = limits.openrouterFree || {};
+  const orfEnabled = orf.enabled !== false;
+  const rpmLimit = Math.max(0, num(orf.rpmLimit, 20));
+  const dailyLimit = Math.max(0, num(orf.dailyLimit, 50));
+  const orTotalCredits = Number(externalBalances?.providers?.openrouter?.totalCredits);
+  const effectiveDailyLimit = (Number.isFinite(orTotalCredits) && orTotalCredits >= 10)
+    ? Math.max(dailyLimit, 1000)
+    : dailyLimit;
+  const orfWarnAt = num(orf.warnAtPct, 80);
+  const orfBlockAt = num(orf.softBlockAtPct, 100);
+  const rpmPct = rpmLimit > 0 ? (orFree1m / rpmLimit) * 100 : 0;
+  const dailyPct = effectiveDailyLimit > 0 ? (orFree24h / effectiveDailyLimit) * 100 : 0;
+  const orfPct = Math.max(rpmPct, dailyPct);
+  const rpmBlocked = orfEnabled && rpmLimit > 0 && rpmPct >= orfBlockAt;
+  const dailyBlocked = orfEnabled && effectiveDailyLimit > 0 && dailyPct >= orfBlockAt;
+  const openrouterFree = {
+    used1m: orFree1m,
+    rpmLimit,
+    remaining1m: Math.max(0, rpmLimit - orFree1m),
+    used24h: orFree24h,
+    dailyLimit: effectiveDailyLimit,
+    remaining24h: Math.max(0, effectiveDailyLimit - orFree24h),
+    pct: orfPct,
+    warn: orfEnabled && orfPct >= orfWarnAt,
+    blocked: rpmBlocked || dailyBlocked,
+    blockedBy: dailyBlocked ? 'daily' : (rpmBlocked ? 'rpm' : null),
+    enabled: orfEnabled,
+  };
+
+  return { monthKey, googleCredits, geminiCli, colabPro, openrouterFree };
 }
 
 function decision(status, reason, headroom) {
@@ -211,6 +257,7 @@ export function checkGuardrailAllow(service, cfg, opts = {}) {
   const status = computePlanGuardrailsStatus(cfg, {
     ledgerPath: opts.ledgerPath,
     now: opts.now ?? Date.now(),
+    externalBalances: opts.externalBalances ?? null,
   });
   const limits = getPlanLimits(cfg);
 
@@ -278,6 +325,33 @@ export function checkGuardrailAllow(service, cfg, opts = {}) {
     }
     if (limit <= 0) return decision('ok', 'Colab Pro guardrail has no monthly CCU limit configured', 0);
     return decision('ok', `Colab Pro OK: ${projected.toFixed(2)} / ${limit} CCU (${projectedPct.toFixed(1)}%)`, headroom);
+  }
+
+  if (service === 'openrouterFree') {
+    const orfCfg = limits.openrouterFree || {};
+    const o = status.openrouterFree;
+    if (orfCfg.enabled === false) return decision('disabled', 'OpenRouter :free guardrail disabled by planLimits', 0);
+    const estimate = Math.max(0, num(opts.estimatedCalls));
+    const projected1m = o.used1m + estimate;
+    const projected24h = o.used24h + estimate;
+    const rpmPct = o.rpmLimit > 0 ? (projected1m / o.rpmLimit) * 100 : 0;
+    const dailyPct = o.dailyLimit > 0 ? (projected24h / o.dailyLimit) * 100 : 0;
+    const projectedPct = Math.max(rpmPct, dailyPct);
+    const warnAt = num(orfCfg.warnAtPct, 80);
+    const blockAt = num(orfCfg.softBlockAtPct, 100);
+    const rem1m = o.rpmLimit > 0 ? Math.max(0, o.rpmLimit - projected1m) : Infinity;
+    const rem24h = o.dailyLimit > 0 ? Math.max(0, o.dailyLimit - projected24h) : Infinity;
+    const rawHeadroom = Math.min(rem1m, rem24h);
+    const headroom = Number.isFinite(rawHeadroom) ? rawHeadroom : 0;
+
+    if (o.blocked || (o.rpmLimit > 0 && (rpmPct >= blockAt || projected1m > o.rpmLimit)) || (o.dailyLimit > 0 && (dailyPct >= blockAt || projected24h > o.dailyLimit))) {
+      return decision('blocked', `OpenRouter :free guardrail: ${projected1m}/${o.rpmLimit} RPM, ${projected24h}/${o.dailyLimit} 24h (${projectedPct.toFixed(1)}%)`, headroom);
+    }
+    if (o.warn || projectedPct >= warnAt) {
+      return decision('warn', `OpenRouter :free usage at ${projectedPct.toFixed(1)}% (${projected1m}/${o.rpmLimit} RPM, ${projected24h}/${o.dailyLimit} 24h, warn at ${warnAt}%)`, headroom);
+    }
+    if (o.rpmLimit <= 0 && o.dailyLimit <= 0) return decision('ok', 'OpenRouter :free guardrail has no RPM/daily limits configured', 0);
+    return decision('ok', `OpenRouter :free OK: ${projected1m}/${o.rpmLimit} RPM, ${projected24h}/${o.dailyLimit} 24h (${projectedPct.toFixed(1)}%)`, headroom);
   }
 
   return decision('blocked', `Unknown guardrail service "${service}"`, 0);

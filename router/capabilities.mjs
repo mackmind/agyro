@@ -3,6 +3,7 @@
 // and Pro capabilities. Standalone-first: every Pro service is optional.
 import { selectRoutes, routeFamily } from './config-loader.mjs';
 import { computePlanGuardrailsStatus, detectOptionalServices, getPlanLimits } from './plan-guardrails.mjs';
+import { computeExhaustedProviders } from './usage-tracker.mjs';
 
 const JULES_NOTE = 'Google Jules shuts down December 31, 2026 (unified into Antigravity).';
 const COLAB_GUIDANCE = 'Use official colab-mcp open_colab_browser_connection for interactive GPU notebooks.';
@@ -25,18 +26,21 @@ export function buildCapabilitiesReport(cfg, {
   cooldowns = {},
   healthStats = {},
   optionalServices = null,
+  externalBalances = null,
   now = Date.now(),
 } = {}) {
   const services = optionalServices && typeof optionalServices === 'object'
     ? { ...optionalServices }
     : detectOptionalServices(cfg);
-  const planGuardrails = computePlanGuardrailsStatus(cfg, { ledgerPath, now });
+  const planGuardrails = computePlanGuardrailsStatus(cfg, { ledgerPath, now, externalBalances });
+  const exhaustedProviders = computeExhaustedProviders(externalBalances, planGuardrails);
   const limits = getPlanLimits(cfg);
   const proMode = proModeFor(services);
 
   const gc = planGuardrails.googleCredits;
   const cli = planGuardrails.geminiCli;
   const colab = planGuardrails.colabPro;
+  const orf = planGuardrails.openrouterFree || {};
   const geminiApiUsable = Boolean(services.geminiApiKey) && !gc.blocked;
   const geminiUsable = geminiApiUsable;
 
@@ -131,6 +135,7 @@ export function buildCapabilitiesReport(cfg, {
   const healthObj = healthStats && typeof healthStats === 'object' && Object.keys(healthStats).length ? healthStats : null;
   const cooldownObj = cooldowns && typeof cooldowns === 'object' && Object.keys(cooldowns).length ? cooldowns : null;
   const enginesObj = enginesAvailable && typeof enginesAvailable === 'object' && Object.keys(enginesAvailable).length ? enginesAvailable : null;
+  const exhaustedObj = exhaustedProviders && Object.keys(exhaustedProviders).length ? exhaustedProviders : null;
 
   function safeSelect(tier) {
     try {
@@ -139,6 +144,7 @@ export function buildCapabilitiesReport(cfg, {
         healthStats: healthObj,
         cooldowns: cooldownObj,
         enginesAvailable: enginesObj,
+        exhaustedProviders: exhaustedObj,
       }) || [];
     } catch {
       return [];
@@ -256,6 +262,52 @@ export function buildCapabilitiesReport(cfg, {
     activeCooldowns: cooldownObj ? Object.keys(cooldownObj).length : 0,
   };
 
+  // ---- provider limits ----------------------------------------------------
+  const dsBal = externalBalances?.providers?.deepseek || null;
+  const orBal = externalBalances?.providers?.openrouter || null;
+  const sfBal = externalBalances?.providers?.siliconflow || null;
+  const providerLimits = {
+    fetchedAt: externalBalances?.fetchedAt || null,
+    deepseek: dsBal ? {
+      ok: Boolean(dsBal.ok),
+      isAvailable: dsBal.ok ? Boolean(dsBal.isAvailable) : null,
+      balances: dsBal.ok ? (dsBal.balances || []) : [],
+      error: dsBal.ok ? null : (dsBal.error || null),
+    } : null,
+    openrouter: {
+      credits: orBal ? {
+        ok: Boolean(orBal.ok),
+        usage: orBal.ok ? (orBal.usage ?? null) : null,
+        usageDaily: orBal.ok ? (orBal.usageDaily ?? null) : null,
+        limitRemaining: orBal.ok ? (orBal.limitRemaining ?? null) : null,
+        remainingCredits: orBal.ok ? (orBal.remainingCredits ?? null) : null,
+        totalCredits: orBal.ok ? (orBal.totalCredits ?? null) : null,
+        isFreeTier: orBal.ok ? Boolean(orBal.isFreeTier) : null,
+        error: orBal.ok ? null : (orBal.error || null),
+      } : null,
+      free: {
+        used1m: num(orf.used1m),
+        rpmLimit: num(orf.rpmLimit, 20),
+        remaining1m: num(orf.remaining1m, 20),
+        used24h: num(orf.used24h),
+        dailyLimit: num(orf.dailyLimit, 50),
+        remaining24h: num(orf.remaining24h, 50),
+        pct: num(orf.pct),
+        warn: Boolean(orf.warn),
+        blocked: Boolean(orf.blocked),
+        blockedBy: orf.blockedBy ?? null,
+        enabled: orf.enabled !== false,
+      },
+    },
+    siliconflow: sfBal ? {
+      ok: Boolean(sfBal.ok),
+      balance: sfBal.ok ? (sfBal.balance ?? null) : null,
+      totalBalance: sfBal.ok ? (sfBal.totalBalance ?? null) : null,
+      error: sfBal.ok ? null : (sfBal.error || null),
+    } : null,
+    exhaustedProviders,
+  };
+
   // ---- markdown -----------------------------------------------------------
   const md = [];
   md.push(`# agyro capabilities — proMode: **${proMode}**`);
@@ -264,6 +316,33 @@ export function buildCapabilitiesReport(cfg, {
   md.push(`- Google credits (month): $${gc.spentUsd.toFixed(2)} / $${gc.limitUsd.toFixed(2)} (${gc.pct.toFixed(1)}%)${gc.blocked ? ' **BLOCKED**' : gc.warn ? ' **WARN**' : ''} · ${gc.calls} calls`);
   md.push(`- Gemini CLI (24h): ${cli.used24h} / ${cli.dailyLimit}${cli.blocked ? ' **BLOCKED**' : cli.warn ? ' **WARN**' : ''}${cli.enabled ? '' : ' (disabled)'}`);
   md.push(`- Colab Pro CCU (month): ${colab.usedCcu.toFixed(2)} / ${colab.limitCcu}${colab.blocked ? ' **BLOCKED**' : colab.warn ? ' **WARN**' : ''}${colab.enabled ? '' : ' (disabled)'}`);
+  md.push(`- OpenRouter :free: ${num(orf.used1m)}/${num(orf.rpmLimit, 20)} RPM · ${num(orf.used24h)}/${num(orf.dailyLimit, 50)} 24h (${num(orf.pct).toFixed(1)}%)${orf.blocked ? ` **BLOCKED (${orf.blockedBy || 'limit'})**` : orf.warn ? ' **WARN**' : ''}${orf.enabled !== false ? '' : ' (disabled)'}`);
+  md.push('');
+  md.push('## Provider limits');
+  if (dsBal) {
+    const dsText = dsBal.ok
+      ? `available=${Boolean(dsBal.isAvailable)}, balances=${(dsBal.balances || []).map((b) => `${b.total} ${b.currency}`).join(', ') || 'n/a'}`
+      : `unavailable (${dsBal.error || 'error'})`;
+    md.push(`- **DeepSeek**: ${dsText}`);
+  } else {
+    md.push('- **DeepSeek**: not fetched');
+  }
+  const orCredText = orBal
+    ? (orBal.ok
+      ? `remainingCredits=${orBal.remainingCredits ?? 'n/a'}, limitRemaining=${orBal.limitRemaining ?? 'n/a'}, totalCredits=${orBal.totalCredits ?? 'n/a'}`
+      : `unavailable (${orBal.error || 'error'})`)
+    : 'not fetched';
+  md.push(`- **OpenRouter**: ${orCredText}; :free ${num(orf.used1m)}/${num(orf.rpmLimit, 20)} RPM · ${num(orf.used24h)}/${num(orf.dailyLimit, 50)} 24h`);
+  if (sfBal) {
+    const sfText = sfBal.ok
+      ? `balance=${sfBal.totalBalance ?? sfBal.balance ?? 'n/a'}`
+      : `unavailable (${sfBal.error || 'error'})`;
+    md.push(`- **SiliconFlow**: ${sfText}`);
+  } else {
+    md.push('- **SiliconFlow**: not fetched');
+  }
+  const gatedEntries = Object.entries(exhaustedProviders);
+  md.push(`- **Gated providers**: ${gatedEntries.length ? gatedEntries.map(([k, r]) => `${k} (${r})`).join('; ') : 'none'}`);
   md.push('');
   md.push('## Pro capabilities');
   for (const [name, cap] of Object.entries(proCapabilities)) {
@@ -282,6 +361,7 @@ export function buildCapabilitiesReport(cfg, {
   return {
     summary,
     planGuardrails,
+    providerLimits,
     tiers,
     proCapabilities,
     routingMatrix,

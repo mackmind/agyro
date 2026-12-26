@@ -11,7 +11,7 @@ import { callRest } from './rest-client.mjs';
 import { recallSharedMemory, MEMORY_CAPTURE_INSTRUCTIONS, extractMemoryCandidates, dedupCandidates, rememberApprovedCandidates, resolveMnemonBin } from './memory-bridge.mjs';
 import { runQualityGate, getChangedFiles } from './quality-gate.mjs';
 import { runDiffReview } from './diff-reviewer.mjs';
-import { recordUsageEvent, readUsageSummary, fetchExternalBalances, formatUsageMarkdown, estimateTokens, getAllCooldowns, clearRouteCooldown, clearAllCooldowns, computeMonthlyBudgetStatus, computeAllMonthlyCosts, computeRouteHealthMap } from './usage-tracker.mjs';
+import { recordUsageEvent, readUsageSummary, fetchExternalBalances, getCachedExternalBalances, computeExhaustedProviders, formatUsageMarkdown, estimateTokens, getAllCooldowns, clearRouteCooldown, clearAllCooldowns, computeMonthlyBudgetStatus, computeAllMonthlyCosts, computeRouteHealthMap } from './usage-tracker.mjs';
 import { MCP_PROFILES, DEFAULT_MCP_CANONICAL_PATH as MCP_CANONICAL_PATH, CREATIVE_MCP_HINT, buildMcpServersForProfile } from './mcp-profiles.mjs';
 import { computePlanGuardrailsStatus, detectOptionalServices } from './plan-guardrails.mjs';
 import { submitGeminiBatch, getGeminiBatchStatus, createGeminiCache, generateWithGeminiCache, deleteGeminiCache, runGeminiCliReadonly, recordColabCcuUsage } from './gemini-pro-tools.mjs';
@@ -533,9 +533,18 @@ async function delegate(args) {
   const effectiveTier = args.tier || (imagePaths.length ? 'multimodal' : 'auto');
   const activeCooldowns = getAllCooldowns();
   const enginesAvailable = computeEnginesAvailable(cfg);
-  const preflightOpts = args.preferred_model
-    ? {}
-    : { healthStats: computeRouteHealthMap(), checkKeys: true, enginesAvailable };
+  let preflightOpts = {};
+  if (!args.preferred_model) {
+    const externalBalances = await fetchBalancesNonBlocking();
+    const guardrails = computePlanGuardrailsStatus(cfg, { externalBalances });
+    const exhaustedProviders = computeExhaustedProviders(externalBalances, guardrails);
+    preflightOpts = {
+      healthStats: computeRouteHealthMap(),
+      checkKeys: true,
+      enginesAvailable,
+      exhaustedProviders,
+    };
+  }
   const routesWithoutCooldown = selectRoutes(cfg, {
     preferredModel: args.preferred_model,
     mode: args.mode || 'auto',
@@ -1115,6 +1124,23 @@ function computeEnginesAvailable(cfg) {
   return enginesAvailable;
 }
 
+async function fetchBalancesNonBlocking(timeoutMs = 1200) {
+  let timer = null;
+  try {
+    return await Promise.race([
+      fetchExternalBalances({ force: false }),
+      new Promise((resolve) => {
+        timer = setTimeout(() => resolve(getCachedExternalBalances()), timeoutMs);
+        timer.unref?.();
+      }),
+    ]);
+  } catch {
+    return getCachedExternalBalances();
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 // Secret-free snapshot (only env var NAMES + booleans).
 async function buildRouterState() {
   const cfg = loadConfig(CONFIG_PATH);
@@ -1170,7 +1196,7 @@ async function buildRouterState() {
     cooldowns: getAllCooldowns(),
     usageToday: usageToday.totals,
     budgets: computeAllMonthlyCosts(cfg),
-    planGuardrails: computePlanGuardrailsStatus(cfg),
+    planGuardrails: computePlanGuardrailsStatus(cfg, { externalBalances: getCachedExternalBalances() }),
     proServices: svc,
     proMode,
   };
@@ -1541,10 +1567,12 @@ async function handle(msg) {
         }
         if (params.uri === CAPABILITIES_URI) {
           const cfg = loadConfig(CONFIG_PATH);
+          const externalBalances = await fetchBalancesNonBlocking();
           const report = buildCapabilitiesReport(cfg, {
             enginesAvailable: computeEnginesAvailable(cfg),
             cooldowns: getAllCooldowns(),
             healthStats: computeRouteHealthMap(),
+            externalBalances,
           });
           return reply({ contents: [{ uri: CAPABILITIES_URI, mimeType: 'application/json', text: JSON.stringify(report, null, 2) }] });
         }
@@ -1606,10 +1634,12 @@ async function handle(msg) {
         }
         if (params.name === 'get_router_capabilities') {
           const cfg = loadConfig(CONFIG_PATH);
+          const externalBalances = await fetchBalancesNonBlocking();
           const report = buildCapabilitiesReport(cfg, {
             enginesAvailable: computeEnginesAvailable(cfg),
             cooldowns: getAllCooldowns(),
             healthStats: computeRouteHealthMap(),
+            externalBalances,
           });
           return reply(withState(report.markdown, report));
         }

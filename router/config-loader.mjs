@@ -205,6 +205,37 @@ export function isConfidentialUnsafe(route) {
   return tags.includes('stealth') || tags.includes('logsdata');
 }
 
+function isRouteExhausted(route, exhaustedProviders) {
+  if (!route || !exhaustedProviders) return false;
+  const id = String(route.id || '').toLowerCase();
+  const model = String(route.model || '').toLowerCase();
+  const engine = String(route.engine || (route.type === 'acp' ? 'commandcode' : '')).toLowerCase();
+  const apiKeyEnv = String(route.apiKeyEnv || '');
+
+  if (exhaustedProviders.deepseek) {
+    const isDirectDeepseek = apiKeyEnv === 'DEEPSEEK_API_KEY'
+      || ((id.includes('deepseek') || model.includes('deepseek'))
+        && (engine === 'commandcode' || (route.type === 'openai_chat' && apiKeyEnv === 'DEEPSEEK_API_KEY')));
+    if (isDirectDeepseek) return true;
+  }
+
+  if (exhaustedProviders.siliconflow) {
+    if (apiKeyEnv === 'SILICONFLOW_API_KEY' || id.startsWith('rest-siliconflow-')) return true;
+  }
+
+  const isOpenRouter = apiKeyEnv === 'OPENROUTER_API_KEY' || id.includes('openrouter') || model.includes('openrouter');
+  if (exhaustedProviders.openrouter_key_exhausted && (apiKeyEnv === 'OPENROUTER_API_KEY' || id.includes('openrouter'))) {
+    return true;
+  }
+  if (isOpenRouter) {
+    const isOrFree = model.includes(':free') || model.includes('openrouter/free') || id.includes('-free');
+    if (isOrFree && exhaustedProviders.openrouter_free) return true;
+    if (!isOrFree && exhaustedProviders.openrouter_paid) return true;
+  }
+
+  return false;
+}
+
 export function selectRoutes(cfg, {
   preferredModel,
   mode = 'auto',
@@ -219,6 +250,7 @@ export function selectRoutes(cfg, {
   healthStats = null,
   checkKeys = false,
   enginesAvailable = null,
+  exhaustedProviders = null,
 } = {}) {
   const byId = new Map(cfg.cascade.map((r) => [r.id, r]));
   let effectiveTier = tier;
@@ -279,6 +311,10 @@ export function selectRoutes(cfg, {
       const eng = r.engine || 'commandcode';
       return enginesAvailable[eng] !== false;
     });
+  }
+
+  if (exhaustedProviders && typeof exhaustedProviders === 'object' && !preferredModel) {
+    routes = routes.filter((r) => !isRouteExhausted(r, exhaustedProviders));
   }
 
   const p = normalizeKey(preferredModel);

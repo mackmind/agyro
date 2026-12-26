@@ -285,6 +285,7 @@ function usageView() {
     const gc = pg.googleCredits || {};
     const cli = pg.geminiCli || {};
     const colab = pg.colabPro || {};
+    const orf = pg.openrouterFree || {};
     guardrailsHtml = `<div class="guardrails-card">
       <div class="guardrails-head">
         <strong>${esc(T('guardrails_title'))}</strong>
@@ -293,6 +294,7 @@ function usageView() {
       ${renderMeter('guard_google_credits', gc.pct, `$${Number(gc.spentUsd || 0).toFixed(2)} / $${Number(gc.limitUsd || 0).toFixed(2)}`, gc)}
       ${renderMeter('guard_gemini_cli', cli.pct, `${Number(cli.used24h || 0)} / ${Number(cli.dailyLimit || 0)}`, cli)}
       ${renderMeter('guard_colab_pro', colab.pct, `${Number(colab.usedCcu || 0).toFixed(1)} / ${Number(colab.limitCcu || 0)}`, colab)}
+      ${renderMeter('guard_openrouter_free', orf.pct, `${Number(orf.used24h || 0)} / ${Number(orf.dailyLimit || 0)} · ${Number(orf.used1m || 0)} / ${Number(orf.rpmLimit || 20)} RPM`, orf)}
     </div>`;
   }
   return bar + guardrailsHtml + kpis + rows + balHtml + geminiHtml;

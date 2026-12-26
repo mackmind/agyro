@@ -1173,6 +1173,13 @@
       "enabled": true,
       "defaultTtlSeconds": 1800,
       "maxTtlSeconds": 7200
+    },
+    "openrouterFree": {
+      "enabled": true,
+      "rpmLimit": 20,
+      "dailyLimit": 50,
+      "warnAtPct": 80,
+      "softBlockAtPct": 100
     }
   }
 }

@@ -77,7 +77,19 @@ function readSseText(raw) {
 function extractRateLimitHeaders(headers) {
   if (!headers) return null;
   const out = {};
-  for (const k of ['retry-after', 'x-ratelimit-limit-requests', 'x-ratelimit-remaining-requests', 'x-ratelimit-reset-requests', 'x-ratelimit-limit-tokens', 'x-ratelimit-remaining-tokens', 'x-ratelimit-reset-tokens']) {
+  for (const k of [
+    'retry-after',
+    'x-ratelimit-limit-requests',
+    'x-ratelimit-remaining-requests',
+    'x-ratelimit-reset-requests',
+    'x-ratelimit-limit-tokens',
+    'x-ratelimit-remaining-tokens',
+    'x-ratelimit-reset-tokens',
+    'x-ratelimit-reset',
+    'ratelimit-remaining',
+    'ratelimit-reset',
+    'ratelimit-limit',
+  ]) {
     const v = headers.get(k);
     if (v != null && v !== '') out[k] = v;
   }

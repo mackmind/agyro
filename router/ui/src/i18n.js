@@ -147,6 +147,7 @@ const en = {
   guard_google_credits: 'Google Credits (Pro)',
   guard_gemini_cli: 'Gemini CLI (24h)',
   guard_colab_pro: 'Colab Pro (CCU / mo)',
+  guard_openrouter_free: 'OpenRouter :free (24h / RPM)',
   guard_disabled: 'disabled',
 
   form_type: 'Type',
@@ -344,6 +345,7 @@ const pl = {
   guard_google_credits: 'Kredyty Google (Pro)',
   guard_gemini_cli: 'Gemini CLI (24h)',
   guard_colab_pro: 'Colab Pro (CCU / mies.)',
+  guard_openrouter_free: 'OpenRouter :free (24h / RPM)',
   guard_disabled: 'wyłączone',
 
   form_type: 'Typ',
