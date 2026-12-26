@@ -1,0 +1,10 @@
+title = "agyro gitleaks configuration"
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Synthetic dummy secret fixtures in unit tests for secret redaction and quality-gate"
+paths = [
+  '''^router/test/''',
+]

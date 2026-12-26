@@ -11,3 +11,4 @@ models.json
 *.key
 mcp_oauth_tokens.json
 config.json
+.serena/

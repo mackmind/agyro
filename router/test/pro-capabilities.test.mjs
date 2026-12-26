@@ -86,8 +86,12 @@ test('plan guardrails: combined $10/mo Google credit cap (interactive + 50% batc
     const now = Date.now();
     const ts = new Date(now).toISOString();
     // $2.00 interactive + $1.50 * 0.5 batch + 1M cached @ $0.075/M + $2.00 Google Cloud = $4.825
+    // Third-party aggregator serving a Gemini model must NOT count toward Google Pro credits
     writeLines(ledgerPath, [
       { ts, kind: 'delegate', routeId: 'dirac-gemini-4-helium', engine: 'dirac', model: 'gemini-4-helium', status: 'ok', costUsd: 2.0 },
+      { ts, kind: 'delegate', routeId: 'rest-openrouter-gemini-free', engine: 'rest', model: 'google/gemini-4-helium:free', status: 'ok', costUsd: 5.0 },
+      { ts, kind: 'delegate', routeId: 'opencode-gemini-free', engine: 'opencode', model: 'google/gemini-4-helium-free', status: 'ok', costUsd: 5.0 },
+      { ts, kind: 'delegate', routeId: 'acp-openrouter-free', engine: 'commandcode', model: 'openrouter-byok/google/gemini-4-helium:free', status: 'ok', costUsd: 5.0 },
       { ts, kind: 'gemini_batch', routeId: 'gemini-batch', engine: 'gemini-batch', model: 'gemini-4-helium', status: 'ok', inputTokens: 1_000_000, outputTokens: 0 },
       { ts, kind: 'gemini_cache', routeId: 'gemini-cache', engine: 'gemini-cache', model: 'gemini-4-helium', status: 'ok', cachedTokens: 1_000_000 },
       { ts, kind: 'google_cloud', routeId: 'google-cloud', engine: 'google_cloud', status: 'ok', costUsd: 2.0 },

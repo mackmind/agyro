@@ -87,11 +87,16 @@ function isGoogleCreditsEvent(ev) {
   if (!ev || typeof ev !== 'object') return false;
   const kind = String(ev.kind || '').toLowerCase();
   const engine = String(ev.engine || '').toLowerCase();
+  const routeId = String(ev.routeId || '').toLowerCase();
+  const model = String(ev.model || '').toLowerCase();
   if (kind === 'gemini_cli' || engine === 'gemini-cli') return false;
   if (['gemini', 'dirac', 'gemini_batch', 'gemini_cache', 'google_cloud', 'google-cloud'].includes(kind)) return true;
   if (['gemini', 'dirac', 'gemini-batch', 'gemini-cache', 'google_cloud', 'google-cloud', 'google'].includes(engine)) return true;
-  const hay = `${ev.routeId || ''} ${ev.model || ''}`.toLowerCase();
-  return hay.includes('gemini');
+  // Exclude third-party aggregators/harnesses even when serving a Gemini model
+  if (['openrouter', 'opencode', 'siliconflow', 'perch', 'vibe', 'freebuff', 'longcat'].includes(engine)) return false;
+  if (engine === 'commandcode' && !model.startsWith('google/') && !model.startsWith('gemini/')) return false;
+  if (routeId.startsWith('rest-openrouter-') || routeId.startsWith('acp-openrouter-') || routeId.startsWith('opencode-') || routeId.startsWith('rest-siliconflow-') || routeId.startsWith('perch-') || routeId.startsWith('vibe-') || routeId.startsWith('rest-longcat-')) return false;
+  return routeId.startsWith('dirac-') || routeId.startsWith('gemini-') || routeId.startsWith('google-');
 }
 
 function isBatchEvent(ev) {
