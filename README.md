@@ -31,13 +31,37 @@ flowchart LR
 
 | Node | Component | Role & Isolation Boundary |
 |------|-----------|---------------------------|
-| **agyro MCP Router** | `router/server.mjs` | Exposes `delegate_smart_task`, quality gate, diff review, usage reporting, and the `app.html` MCP App UI over stdio. |
+| **agyro MCP Router** | `router/server.mjs` | Exposes `delegate_smart_task`, `get_router_capabilities`, quality gate, diff review, usage reporting, and the `app.html` MCP App UI over stdio. |
 | **External ACP Agents** | `router/acp-client.mjs` + `*-acp-shim.mjs` | Spawns `commandcode`, `perch`, `freebuff`, `vibe`, `opencode`, and `dirac` through `buildSanitizedEnv()`, which strips `GOOGLE_*`, `GEMINI_*`, `ANTIGRAVITY_*`, and `CLOUDSDK_*` before launch. |
 | **OpenAI-Compatible REST** | `router/rest-client.mjs` | Streams chat completions via `apiKeyEnv` lookup only (never raw keys) across Meta AI, DeepSeek, OpenRouter, OpenCode Zen, LongCat, SiliconFlow, and FreeLLMAPI. |
 | **Layer 1 Local CLI Gate** | `router/quality-gate.mjs` | Runs `gitleaks`, language linters, and targeted tests locally using **0 LLM tokens** before external review. |
 | **Local mnemon Memory** | `router/memory-bridge.mjs` | Performs gated local recall and secret-filtered, deduplicated insight capture against local `mnemon` storage. |
 
 Delegation is strictly one-way: Antigravity initiates; neither `agyro` nor any external provider invokes, wraps, or proxies Antigravity (`agy`, `agy -p`, `agy acp`). Results return only as MCP responses on the same stdio session.
+
+## Tier Cascade & Optional Pro Routing Graph
+
+```mermaid
+flowchart LR
+  AGY["Antigravity Agent"] -->|"1. Inspect live headroom"| CAP["get_router_capabilities"]
+  CAP --> NEON["neon (Dirac)"]
+  NEON --> HELIUM["helium (Dirac)"]
+  HELIUM --> ADV["advanced"]
+  ADV --> REV["reviewer (W2)"]
+  REV --> CODER["coder"]
+  CODER --> ROUTINE["routine"]
+  MM["multimodal"] --> CODER
+  CAP -.->|"Optional Pro lanes"| BATCH["Gemini Batch 50pct off"]
+  CAP -.->|"Optional Pro lanes"| CACHE["Context Cache 20x cheaper"]
+  CAP -.->|"Optional Pro lanes"| GCLI["Gemini CLI 24h cap"]
+  CAP -.->|"Optional Pro lanes"| COLAB["Colab MCP 200 CCU cap"]
+```
+
+- **Self-Describing Capabilities (`get_router_capabilities` + `agyro://capabilities`):** Agents query live route health, active cooldowns, plan-limit headroom, and workload recommendations automatically without user hand-holding.
+- **Health-Aware Pre-Flight Routing:** Skips routes with unset REST keys or unavailable ACP engines, and automatically demotes degraded routes with `3+` consecutive failures (or `< 25%` 24h OK rate across `>= 4` calls).
+- **Hard Plan-Limit Guardrails (`planLimits`):** Enforces a `$10/mo` Google credits cap (covering interactive calls, 50%-discounted batch jobs, and context cache), a `1200/24h` Gemini CLI rolling cap (safety buffer under 1,500/day), and a `180/mo` Colab CCU cap (safety buffer under 200 CCU).
+- **Zero-Pro Standalone Guarantee:** Works at 100% capacity with zero Google AI Pro subscription or optional CLIs — optional lanes activate only when their keys or binaries are present and fall back seamlessly otherwise.
+- **Google Jules Note:** Intentionally excluded — Jules entered read-only mode in November 2026 and shuts down permanently on **December 31, 2026** (unified into Antigravity).
 
 ## Supported Models & Tiers
 
@@ -61,21 +85,30 @@ Delegation is strictly one-way: Antigravity initiates; neither `agyro` nor any e
 
 | Provider / Engine | Models Included (Route IDs) | Tiers | Auth / Key |
 |-------------------|-----------------------------|-------|------------|
-| **Dirac ACP** (4) | `gemini-4-helium` (`dirac-gemini-4-helium`), `gemini-4-neon` (`dirac-gemini-4-neon`), `gemini-4-argon` (`dirac-gemini-4-argon`, off), `gemini-4-carbon` (`dirac-gemini-4-carbon`, off) | `helium`, `neon`, `advanced` | `GEMINI_API_KEY` via `passEnvMap` (`DIRAC_API_KEY`, isolated) |
-| **OpenCode ACP** (7) | `opencode/nemotron-3.5-super-vl-free`, `opencode/hy4-flash-free`, `opencode/deepseek-v4.1-flash-free`, `opencode/muse-ember-1.1-free`, `opencode/mimo-v2.6-flash-free`, `opencode/flint-v1.1-free`, `opencode/iceman-free` (`stealth`) | `advanced`, `reviewer`, `coder`, `routine`, `multimodal` | OpenCode CLI (`OPENCODE_ACP_BIN`) |
-| **OpenCode Zen REST** (1) | `nemotron-3.5-lightning-free` (`zen-rest-nemotron-3.5-lightning-free`, off) | `routine` | `OPENCODE_API_KEY` |
-| **Command Code ACP** (5) | `deepseek-direct/deepseek-flash` (`acp-deepseek-v4.1-flash`), `meta-ai/muse-spark-1.3` (`acp-muse-spark-1.3`), `meta-ai/muse-ember-1.1` (`acp-muse-ember-1.1`), `openrouter-byok/openrouter/free` (`acp-openrouter-free`), `longcat/longcat-2.5-preview` (`acp-longcat-2.5`, off) | `advanced`, `coder`, `routine` | Command Code CLI + BYOK env keys |
-| **Perch ACP** (3) | `pro` (`perch-roost-pro`, Roost Pro 1M), `deepseek-v4.1-flash-1017` (`perch-deepseek-v4.1-flash`), `standard` (`perch-roost`, off) | `advanced`, `coder` | Perch CLI (`PERCH_BIN`) |
-| **Freebuff ACP** (1) | `deepseek-v4.1-flash-high` (`acp-freebuff`) | `coder` | Freebuff CLI (`FREEBUFF_MCP_CLI`) |
-| **Mistral Vibe ACP** (5) | `zai-glm-5-3` (`vibe-glm-5.3`, off), `zai-glm-5-3-flash` (`vibe-glm-5.3-flash`, off), `mistral-large-4-0` (`vibe-mistral-large-4`, off), `mistral-medium-latest` (`vibe-mistral-medium-3.5`, off), `deepseek-v4-1-flash-1017` (`vibe-deepseek-v4.1-flash`, off) | `advanced`, `reviewer`, `coder`, `multimodal` | Mistral Vibe CLI (`VIBE_ACP_BIN`) |
-| **Meta AI REST** (2) | `muse-spark-1.3` (`rest-muse-spark-1.3`), `muse-ember-1.1` (`rest-muse-ember-1.1`) | `advanced`, `reviewer`, `coder` | `META_API_KEY` |
-| **DeepSeek Direct REST** (1) | `deepseek-flash` (`rest-deepseek-v4.1-flash`) | `reviewer`, `coder` | `DEEPSEEK_API_KEY` |
-| **OpenRouter REST** (4) | `nvidia/nemotron-3.5-super-vl:free` (`rest-openrouter-nemotron-3.5-super-vl-free`), `nvidia/nemotron-3.5-lightning:free` (`rest-openrouter-nemotron-3.5-lightning-free`), `nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free` (`rest-openrouter-nemotron-nano-omni-free`), `openrouter/free` (`rest-openrouter-free`) | `reviewer`, `routine`, `multimodal` | `OPENROUTER_API_KEY` |
-| **LongCat REST** (1) | `LongCat-2.5-Preview` (`rest-longcat-2.5`, off) | `advanced`, `reviewer` | `LONGCAT_API_KEY` |
-| **SiliconFlow REST** (1) | `deepseek-ai/DeepSeek-V4.1-Flash` (`rest-siliconflow-deepseek-v4.1-flash`, off) | `coder` | `SILICONFLOW_API_KEY` |
+| <img src="./assets/logos/google-gemini.svg" width="16" height="16" alt="" /> **Dirac ACP** (4) | `gemini-4-helium` (`dirac-gemini-4-helium`), `gemini-4-neon` (`dirac-gemini-4-neon`), `gemini-4-argon` (`dirac-gemini-4-argon`, off), `gemini-4-carbon` (`dirac-gemini-4-carbon`, off) | `helium`, `neon`, `advanced` | `GEMINI_API_KEY` via `passEnvMap` (`DIRAC_API_KEY`, isolated) |
+| <img src="./assets/logos/opencode.svg" width="16" height="16" alt="" /> **OpenCode ACP** (7) | `opencode/nemotron-3.5-super-vl-free`, `opencode/hy4-flash-free`, `opencode/deepseek-v4.1-flash-free`, `opencode/muse-ember-1.1-free`, `opencode/mimo-v2.6-flash-free`, `opencode/flint-v1.1-free`, `opencode/iceman-free` (`stealth`) | `advanced`, `reviewer`, `coder`, `routine`, `multimodal` | OpenCode CLI (`OPENCODE_ACP_BIN`) |
+| <img src="./assets/logos/opencode.svg" width="16" height="16" alt="" /> <img src="./assets/logos/nvidia.svg" width="16" height="16" alt="" /> **OpenCode Zen REST** (1) | `nemotron-3.5-lightning-free` (`zen-rest-nemotron-3.5-lightning-free`, off) | `routine` | `OPENCODE_API_KEY` |
+| <img src="./assets/logos/commandcode.svg" width="16" height="16" alt="" /> **Command Code ACP** (5) | `deepseek-direct/deepseek-flash` (`acp-deepseek-v4.1-flash`), `meta-ai/muse-spark-1.3` (`acp-muse-spark-1.3`), `meta-ai/muse-ember-1.1` (`acp-muse-ember-1.1`), `openrouter-byok/openrouter/free` (`acp-openrouter-free`), `longcat/longcat-2.5-preview` (`acp-longcat-2.5`, off) | `advanced`, `coder`, `routine` | Command Code CLI + BYOK env keys |
+| <img src="./assets/logos/perch.svg" width="16" height="16" alt="" /> **Perch ACP** (3) | `pro` (`perch-roost-pro`, Roost Pro 1M), `deepseek-v4.1-flash-1017` (`perch-deepseek-v4.1-flash`), `standard` (`perch-roost`, off) | `advanced`, `coder` | Perch CLI (`PERCH_BIN`) |
+| <img src="./assets/logos/freebuff.svg" width="16" height="16" alt="" /> **Freebuff ACP** (1) | `deepseek-v4.1-flash-high` (`acp-freebuff`) | `coder` | Freebuff CLI (`FREEBUFF_MCP_CLI`) |
+| <img src="./assets/logos/mistral.svg" width="16" height="16" alt="" /> <img src="./assets/logos/zai-glm.svg" width="16" height="16" alt="" /> **Mistral Vibe ACP** (5) | `zai-glm-5-3` (`vibe-glm-5.3`, off), `zai-glm-5-3-flash` (`vibe-glm-5.3-flash`, off), `mistral-large-4-0` (`vibe-mistral-large-4`, off), `mistral-medium-latest` (`vibe-mistral-medium-3.5`, off), `deepseek-v4-1-flash-1017` (`vibe-deepseek-v4.1-flash`, off) | `advanced`, `reviewer`, `coder`, `multimodal` | Mistral Vibe CLI (`VIBE_ACP_BIN`) |
+| <img src="./assets/logos/meta.svg" width="16" height="16" alt="" /> **Meta AI REST** (2) | `muse-spark-1.3` (`rest-muse-spark-1.3`), `muse-ember-1.1` (`rest-muse-ember-1.1`) | `advanced`, `reviewer`, `coder` | `META_API_KEY` |
+| <img src="./assets/logos/deepseek.svg" width="16" height="16" alt="" /> **DeepSeek Direct REST** (1) | `deepseek-flash` (`rest-deepseek-v4.1-flash`) | `reviewer`, `coder` | `DEEPSEEK_API_KEY` |
+| <img src="./assets/logos/openrouter.svg" width="16" height="16" alt="" /> <img src="./assets/logos/nvidia.svg" width="16" height="16" alt="" /> **OpenRouter REST** (4) | `nvidia/nemotron-3.5-super-vl:free` (`rest-openrouter-nemotron-3.5-super-vl-free`), `nvidia/nemotron-3.5-lightning:free` (`rest-openrouter-nemotron-3.5-lightning-free`), `nvidia/nemotron-nano-omni-30b-a3b-reasoning:free` (`rest-openrouter-nemotron-nano-omni-free`), `openrouter/free` (`rest-openrouter-free`) | `reviewer`, `routine`, `multimodal` | `OPENROUTER_API_KEY` |
+| <img src="./assets/logos/longcat.svg" width="16" height="16" alt="" /> **LongCat REST** (1) | `LongCat-2.5-Preview` (`rest-longcat-2.5`, off) | `advanced`, `reviewer` | `LONGCAT_API_KEY` |
+| <img src="./assets/logos/siliconflow.svg" width="16" height="16" alt="" /> **SiliconFlow REST** (1) | `deepseek-ai/DeepSeek-V4.1-Flash` (`rest-siliconflow-deepseek-v4.1-flash`, off) | `coder` | `SILICONFLOW_API_KEY` |
 | **FreeLLMAPI Local REST** (2) | `fusion` (`freellmapi-fusion`, off), `auto` (`freellmapi-auto`, off) | Cascade / alias | `FREELLMAPI_API_KEY` (`127.0.0.1:31415`) |
 
+### Optional Google AI Pro Lanes
+
+| Service / Lane | Purpose & Guardrail | Auth / Surface |
+|----------------|---------------------|----------------|
+| <img src="./assets/logos/google-gemini.svg" width="16" height="16" alt="" /> **Gemini Batch, Context Cache & CLI** | 50%-discounted `:batchGenerateContent`, TTL-bounded (`<= 2h`) `cachedContents`, and read-only `gemini` CLI (`1200/24h` rolling cap, `$10/mo` combined credits cap) | `GEMINI_API_KEY` (`x-goog-api-key`) / unmodified `gemini` binary |
+| <img src="./assets/logos/colab.svg" width="16" height="16" alt="" /> **Google Colab Pro** | Interactive GPU notebook guidance via official `colab-mcp` plus local manual CCU ledger accounting (`180/mo` CCU cap) | Official `colab-mcp` (`open_colab_browser_connection`) |
+
 ## Quantified Benefits (Anonymized Real-World Telemetry)
+
+<p align="center"><img src="./assets/benefits-chart.svg" alt="agyro cost and quota comparison chart" width="760" /></p>
 
 > Aggregate local ledger telemetry (`usage-ledger.jsonl`). Contains zero private repository names, prompts, file paths, or account identifiers.
 
@@ -97,29 +130,32 @@ Delegation is strictly one-way: Antigravity initiates; neither `agyro` nor any e
   - **Windows (PowerShell):** `scripts/install.ps1` (`-InstallDir`, `-WithPlugins`, `-MergeMcp`)
   - **macOS / Linux (Bash):** `scripts/install.sh` (`--install-dir`, `--with-plugins`, `--merge-mcp`)
 - **In-panel API Keys menu:** Open the `agyro` MCP App panel in Antigravity and use the **API Keys** menu for one-click links to every provider's key portal.
-- **Pre-packaged archives:** Download tagged releases from **[GitHub Releases (`v2.3.0`)](https://github.com/mackmind/agyro/releases/tag/v2.3.0)**.
+- **Pre-packaged archives:** Download tagged releases from **[GitHub Releases (`v2.4.0`)](https://github.com/mackmind/agyro/releases/tag/v2.4.0)**.
 
-## What's New in v2.3
+## What's New in v2.4
 
-- **Bilingual EN / PL MCP App UI (`app.html`):** Auto-detects the host/system locale and adds a manual `Auto / EN / PL` language override plus the in-panel **API Keys** portal menu.
-- **Portable config:** `${HERE}`, `${HOME}`, `${NODE}` interpolation in `models.json` and an optional `models.local.json` overlay.
-- **Cooldowns & housekeeping:** `model_unavailable` cooldown (HTTP 404 / retired models), persistent `cooldowns.json`, ledger cache, and `pruneOldRuns` cleanup of old run logs.
-- **Resilient REST streaming:** Incremental SSE checkpoints, `AbortController` timeout/cancel, one 502/503 retry, and `supportedEfforts` passthrough.
-- **Budgets:** Multi-provider monthly USD/PLN cost estimates for Gemini, Meta, and DeepSeek families.
-- **Tooling & engines:** `test_active` (parallel probe of enabled routes), lightweight Freebuff handshake probe, and Dirac Gemini 4 Helium Tier 1.
+- **Self-describing capabilities (`get_router_capabilities` + `agyro://capabilities`):** Returns live route health, active cooldowns, `planLimits` headroom, and task-to-route recommendations (`proMode`: `active` / `partial` / `standalone`).
+- **Health-aware pre-flight routing:** Skips unset REST keys and unavailable ACP engines, and automatically demotes routes with `3+` consecutive failures or `< 25%` 24h OK rate (`>= 4` calls).
+- **Optional Google AI Pro lanes & hard guardrails (`plan-guardrails.mjs`, `gemini-pro-tools.mjs`):** Adds `$10/mo` Google credits cap (including 50%-discounted Gemini Batch and `<= 2h` Context Caching), `1200/24h` unmodified read-only Gemini CLI cap, and `180/mo` Colab Pro CCU ledger accounting while remaining 100% standalone-capable.
+- **Visual comparison & provider branding:** Adds `assets/benefits-chart.svg` and 14 provider/harness logos under `assets/logos/`.
 
 ## What's Inside
 
 ```text
 agyro/
 ├── INSTALL.md                   # Step-by-step installation, env vars, and verification guide
-├── assets/                      # Project emblem icons (agyro-icon.png, agyro-icon.svg)
+├── assets/                      # Project emblems (agyro-icon.*), benefits-chart.svg, and logos/
+│   ├── benefits-chart.svg       # Cost & quota comparison chart embedded in README
+│   └── logos/                   # 14 provider & harness SVG logos for route tables
 ├── scripts/
 │   ├── install.ps1              # Zero-dependency Windows PowerShell installer
 │   └── install.sh               # Zero-dependency macOS/Linux Bash installer
 ├── router/                      # Zero-dependency MCP stdio model router + MCP App GUI
-│   ├── server.mjs               # MCP server (delegate_smart_task, quality gate, diff review, usage)
+│   ├── server.mjs               # MCP server (delegate_smart_task, capabilities, quality gate, diff review, usage)
 │   ├── config-loader.mjs        # Config loader, route selection, env sanitization, limit classifier
+│   ├── capabilities.mjs         # Live capabilities & routing matrix report (get_router_capabilities)
+│   ├── plan-guardrails.mjs      # Local ledger guardrails ($10/mo Google credits, 1200/24h CLI, 180/mo Colab CCU)
+│   ├── gemini-pro-tools.mjs     # Optional Gemini Batch, Context Cache, read-only CLI, and Colab CCU helpers
 │   ├── acp-client.mjs           # ACP JSON-RPC client with Return-and-Resume & safety rules
 │   ├── rest-client.mjs          # OpenAI-compatible streaming REST client
 │   ├── diff-reviewer.mjs        # Layer 2 cross-model diff reviewer (anti-echo family exclusion)
@@ -131,7 +167,7 @@ agyro/
 │   ├── *-acp-shim.mjs           # Thin ACP shims for Dirac, Freebuff, OpenCode, Vibe
 │   ├── models.example.json      # Sanitized example configuration (37 routes, 7 tiers)
 │   ├── app.html & ui/           # Interactive bilingual MCP App UI panel (ui/src/i18n.js: EN / PL)
-│   └── test/                    # Self-tests, v2 regression suite, Bugbot eval harness
+│   └── test/                    # Self-tests, v2 regression suite, Pro capabilities tests, Bugbot eval harness
 ├── plugins/
 │   ├── harness-guardrails/      # Deterministic PreToolUse safety hook + specialist subagents
 │   └── freebuff-bridge/         # One-way Freebuff delegation rules & skill

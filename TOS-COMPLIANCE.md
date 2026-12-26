@@ -17,6 +17,15 @@ This document summarizes the architectural compliance boundaries enforced across
 5. **Local-only quality & memory tools:** Layer 1 `quality-gate.mjs` runs deterministic local CLIs (`gitleaks`, `ruff`, `pyright`, `biome`, `ohmyrust`, `ohmygo`, `PSScriptAnalyzer`, `shellcheck`). `memory-bridge.mjs` talks strictly to local `mnemon` storage with deterministic secret filtering and deduplication.
 6. **Zero raw credentials:** All configuration examples contain placeholders only; real secrets live exclusively in user environment variables.
 
+## Optional Google AI Pro Service Boundaries
+
+Every Google AI Pro capability in `agyro` is optional, degrades cleanly to standalone routes when absent, and enforces strict API/CLI isolation:
+
+- **Gemini Batch API & Context Caching:** Calls only official `generativelanguage.googleapis.com/v1beta` REST endpoints (`:batchGenerateContent` and `cachedContents`) authenticated with `x-goog-api-key` from the user's `GEMINI_API_KEY`. Enforces a pre-flight budget guard against the combined monthly Google credits cap, bounds cache TTL (`<= 2h` / `7200s`), and performs zero OAuth token extraction.
+- **Unmodified Gemini CLI:** Invokes only the official Apache-2.0 `gemini` binary in read-only mode (`-p ... --output-format json`, `windowsHide: true`) with a sanitized environment (`buildSanitizedEnv()` plus an explicit fuse deleting `ANTIGRAVITY_*` and `GOOGLE_APPLICATION_CREDENTIALS`), zero `oauth_creds.json` reads, and a rolling 24h call cap (`1200/24h`).
+- **Google Colab Pro:** Zero headless scraping, session hijacking, or unofficial browser automation. Interactive GPU notebooks are strictly guided to official `colab-mcp` (`open_colab_browser_connection`) paired with local manual CCU ledger tracking (`180/mo` CCU cap).
+- **Google Jules:** Intentionally excluded — Jules shuts down permanently on December 31, 2026 (unified into Antigravity).
+
 ## Self-Verification Checklist
 
 Run these commands from the repository root. Every check is local.

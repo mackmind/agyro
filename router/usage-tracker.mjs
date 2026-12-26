@@ -162,6 +162,13 @@ export function recordUsageEvent(ev = {}, { ledgerPath = getLedgerPath(), skipCo
     savedAgyTurn: Boolean(ev.savedAgyTurn),
     rateLimitHeaders: ev.rateLimitHeaders || null,
   };
+  if (ev.costUsd !== undefined && ev.costUsd !== null && Number.isFinite(Number(ev.costUsd))) {
+    entry.costUsd = Number(ev.costUsd);
+  }
+  if (ev.ccuUsed !== undefined && ev.ccuUsed !== null && Number.isFinite(Number(ev.ccuUsed))) {
+    entry.ccuUsed = Number(ev.ccuUsed);
+  }
+  if (ev.note) entry.note = String(ev.note);
 
   let cdPath = null;
   let cdMutated = false;
@@ -284,6 +291,53 @@ export function readLedgerEntries(ledgerPath = getLedgerPath()) {
   }
   ledgerCache = { path: ledgerPath, mtimeMs: stat.mtimeMs, size: stat.size, entries };
   return entries;
+}
+
+export function computeRouteHealthMap({ ledgerPath = getLedgerPath(), windowHours = 24, now = Date.now() } = {}) {
+  const tsNow = Number.isFinite(Number(now)) ? Number(now) : Date.now();
+  const hours = Number.isFinite(Number(windowHours)) ? Number(windowHours) : 24;
+  const cutoff = tsNow - hours * 3600 * 1000;
+
+  const scoped = [];
+  for (const ev of readLedgerEntries(ledgerPath)) {
+    if (!ev || !ev.routeId) continue;
+    const tsMs = Date.parse(ev.ts || '');
+    if (!Number.isFinite(tsMs) || tsMs < cutoff || tsMs > tsNow) continue;
+    scoped.push({ ev, tsMs });
+  }
+  scoped.sort((a, b) => a.tsMs - b.tsMs);
+
+  const buckets = new Map();
+  for (const { ev } of scoped) {
+    let b = buckets.get(ev.routeId);
+    if (!b) {
+      b = { calls: 0, ok: 0, totalDurationMs: 0, consecutiveFailures: 0 };
+      buckets.set(ev.routeId, b);
+    }
+    b.calls++;
+    b.totalDurationMs += Number(ev.durationMs) || 0;
+    if (ev.status === 'ok') {
+      b.ok++;
+      b.consecutiveFailures = 0;
+    } else {
+      b.consecutiveFailures++;
+    }
+  }
+
+  const out = {};
+  for (const [routeId, b] of buckets) {
+    const okPct = b.calls ? (b.ok / b.calls) * 100 : 0;
+    const degraded = b.consecutiveFailures >= 3 || (b.calls >= 4 && okPct < 25);
+    out[routeId] = {
+      calls: b.calls,
+      ok: b.ok,
+      okPct,
+      avgDurationMs: b.calls ? Math.round(b.totalDurationMs / b.calls) : 0,
+      consecutiveFailures: b.consecutiveFailures,
+      degraded,
+    };
+  }
+  return out;
 }
 
 export function readUsageSummary({ period = '7d', ledgerPath = getLedgerPath() } = {}) {

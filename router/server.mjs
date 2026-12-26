@@ -11,17 +11,21 @@ import { callRest } from './rest-client.mjs';
 import { recallSharedMemory, MEMORY_CAPTURE_INSTRUCTIONS, extractMemoryCandidates, dedupCandidates, rememberApprovedCandidates, resolveMnemonBin } from './memory-bridge.mjs';
 import { runQualityGate, getChangedFiles } from './quality-gate.mjs';
 import { runDiffReview } from './diff-reviewer.mjs';
-import { recordUsageEvent, readUsageSummary, fetchExternalBalances, formatUsageMarkdown, estimateTokens, getAllCooldowns, clearRouteCooldown, clearAllCooldowns, computeMonthlyBudgetStatus, computeAllMonthlyCosts } from './usage-tracker.mjs';
+import { recordUsageEvent, readUsageSummary, fetchExternalBalances, formatUsageMarkdown, estimateTokens, getAllCooldowns, clearRouteCooldown, clearAllCooldowns, computeMonthlyBudgetStatus, computeAllMonthlyCosts, computeRouteHealthMap } from './usage-tracker.mjs';
 import { MCP_PROFILES, DEFAULT_MCP_CANONICAL_PATH as MCP_CANONICAL_PATH, CREATIVE_MCP_HINT, buildMcpServersForProfile } from './mcp-profiles.mjs';
+import { computePlanGuardrailsStatus, detectOptionalServices } from './plan-guardrails.mjs';
+import { submitGeminiBatch, getGeminiBatchStatus, createGeminiCache, generateWithGeminiCache, deleteGeminiCache, runGeminiCliReadonly, recordColabCcuUsage } from './gemini-pro-tools.mjs';
+import { buildCapabilitiesReport } from './capabilities.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const execFileAsync = promisify(execFile);
 const CONFIG_PATH = process.env.AGYRO_CONFIG || process.env.SMART_ROUTER_CONFIG || path.join(HERE, 'models.json');
 const MARKER = '[WYMAGANA DECYZJA SUBAGENTA]';
 const APP_URI = 'ui://agyro/app.html';
+const CAPABILITIES_URI = 'agyro://capabilities';
 const APP_MIME = 'text/html;profile=mcp-app';
 const APP_HTML_PATH = process.env.AGYRO_APP_HTML || process.env.SMART_ROUTER_APP_HTML || path.join(HERE, 'app.html');
-const AGYRO_ICON_DATA_URI = 'data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAxMjggMTI4IiBmaWxsPSJub25lIj4KICA8ZGVmcz4KICAgIDxsaW5lYXJHcmFkaWVudCBpZD0iYWd5cm8tYmFyIiB4MT0iNjQiIHkxPSIxNCIgeDI9IjY0IiB5Mj0iNjgiIGdyYWRpZW50VW5pdHM9InVzZXJTcGFjZU9uVXNlIj4KICAgICAgPHN0b3Agb2Zmc2V0PSIwJSIgc3RvcC1jb2xvcj0iIzQyODVGNCIvPgogICAgICA8c3RvcCBvZmZzZXQ9IjM1JSIgc3RvcC1jb2xvcj0iI0VBNDMzNSIvPgogICAgICA8c3RvcCBvZmZzZXQ9IjcwJSIgc3RvcC1jb2xvcj0iI0ZCQkMwNSIvPgogICAgICA8c3RvcCBvZmZzZXQ9IjEwMCUiIHN0b3AtY29sb3I9IiMzNEE4NTMiLz4KICAgIDwvbGluZWFyR3JhZGllbnQ+CiAgICA8bGluZWFyR3JhZGllbnQgaWQ9ImFneXJvLW9yYml0IiB4MT0iNDUiIHkxPSI4OCIgeDI9IjgzIiB5Mj0iMTA0IiBncmFkaWVudFVuaXRzPSJ1c2VyU3BhY2VPblVzZSI+CiAgICAgIDxzdG9wIG9mZnNldD0iMCUiIHN0b3AtY29sb3I9IiNGQkJDMDUiLz4KICAgICAgPHN0b3Agb2Zmc2V0PSIxMDAlIiBzdG9wLWNvbG9yPSIjMzRBODUzIi8+CiAgICA8L2xpbmVhckdyYWRpZW50PgogIDwvZGVmcz4KICA8cmVjdCB4PSI1MyIgeT0iMTQiIHdpZHRoPSIyMiIgaGVpZ2h0PSI1NCIgcng9IjExIiBmaWxsPSJ1cmwoI2FneXJvLWJhcikiLz4KICA8Y2lyY2xlIGN4PSI2NCIgY3k9Ijk2IiByPSIxOCIgc3Ryb2tlPSIjOUFBMEE2IiBzdHJva2Utb3BhY2l0eT0iMC40NSIgc3Ryb2tlLXdpZHRoPSIyIi8+CiAgPGVsbGlwc2UgY3g9IjY0IiBjeT0iOTYiIHJ4PSIxOSIgcnk9IjgiIHRyYW5zZm9ybT0icm90YXRlKDM1IDY0IDk2KSIgc3Ryb2tlPSIjNDI4NUY0IiBzdHJva2Utd2lkdGg9IjMiLz4KICA8ZWxsaXBzZSBjeD0iNjQiIGN5PSI5NiIgcng9IjE5IiByeT0iOCIgdHJhbnNmb3JtPSJyb3RhdGUoLTM1IDY0IDk2KSIgc3Ryb2tlPSJ1cmwoI2FneXJvLW9yYml0KSIgc3Ryb2tlLXdpZHRoPSIzIi8+CiAgPGNpcmNsZSBjeD0iNjQiIGN5PSI5NiIgcj0iNS41IiBmaWxsPSIjRUE0MzM1Ii8+CiAgPGNpcmNsZSBjeD0iNjIuMiIgY3k9Ijk0LjIiIHI9IjEuNiIgZmlsbD0iI0ZGRkZGRiIgZmlsbC1vcGFjaXR5PSIwLjkiLz4KPC9zdmc+Cg==';
+const AGYRO_ICON_DATA_URI = 'data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAxMjggMTI4IiBmaWxsPSJub25lIj4KICA8ZGVmcz4KICAgIDwhLS0gQW50aWdyYXZpdHkgYmx1ZSBwaWxsYXIgd2l0aCBsb2NhbGl6ZWQgd2FybSByZWQgZ2xvdyBhdCBib3R0b20tcmlnaHQgLS0+CiAgICA8bGluZWFyR3JhZGllbnQgaWQ9ImFneXJvLWJsdWUiIHgxPSI1NiIgeTE9IjEyIiB4Mj0iNzIiIHkyPSI3MCIgZ3JhZGllbnRVbml0cz0idXNlclNwYWNlT25Vc2UiPgogICAgICA8c3RvcCBvZmZzZXQ9IjAlIiBzdG9wLWNvbG9yPSIjNjBBNUZBIi8+CiAgICAgIDxzdG9wIG9mZnNldD0iNDUlIiBzdG9wLWNvbG9yPSIjMjU2M0VCIi8+CiAgICAgIDxzdG9wIG9mZnNldD0iMTAwJSIgc3RvcC1jb2xvcj0iIzFENEVEOCIvPgogICAgPC9saW5lYXJHcmFkaWVudD4KICAgIDxyYWRpYWxHcmFkaWVudCBpZD0iYWd5cm8tcmVkLWJsb29tIiBjeD0iNzYlIiBjeT0iODQlIiByPSI2MiUiIGZ4PSI3NiUiIGZ5PSI4NCUiPgogICAgICA8c3RvcCBvZmZzZXQ9IjAlIiBzdG9wLWNvbG9yPSIjRUY0NDQ0IiBzdG9wLW9wYWNpdHk9IjAuOTYiLz4KICAgICAgPHN0b3Agb2Zmc2V0PSI1MiUiIHN0b3AtY29sb3I9IiNFQTQzMzUiIHN0b3Atb3BhY2l0eT0iMC41OCIvPgogICAgICA8c3RvcCBvZmZzZXQ9IjEwMCUiIHN0b3AtY29sb3I9IiMyNTYzRUIiIHN0b3Atb3BhY2l0eT0iMCIvPgogICAgPC9yYWRpYWxHcmFkaWVudD4KICAgIDwhLS0gQW50aXF1ZSBicnVzaGVkIGJyYXNzIGdyYWRpZW50cyAtLT4KICAgIDxsaW5lYXJHcmFkaWVudCBpZD0iYnJhc3Mtb3V0ZXIiIHgxPSI0MiIgeTE9Ijc2IiB4Mj0iODYiIHkyPSIxMTYiIGdyYWRpZW50VW5pdHM9InVzZXJTcGFjZU9uVXNlIj4KICAgICAgPHN0b3Agb2Zmc2V0PSIwJSIgc3RvcC1jb2xvcj0iI0Y2RDg4QyIvPgogICAgICA8c3RvcCBvZmZzZXQ9IjI4JSIgc3RvcC1jb2xvcj0iI0M5OTczOCIvPgogICAgICA8c3RvcCBvZmZzZXQ9IjYyJSIgc3RvcC1jb2xvcj0iIzdENTYxOCIvPgogICAgICA8c3RvcCBvZmZzZXQ9IjEwMCUiIHN0b3AtY29sb3I9IiNFNUI5NUMiLz4KICAgIDwvbGluZWFyR3JhZGllbnQ+CiAgICA8bGluZWFyR3JhZGllbnQgaWQ9ImJyYXNzLWRpc2MiIHgxPSI0NCIgeTE9IjkwIiB4Mj0iODQiIHkyPSIxMDIiIGdyYWRpZW50VW5pdHM9InVzZXJTcGFjZU9uVXNlIj4KICAgICAgPHN0b3Agb2Zmc2V0PSIwJSIgc3RvcC1jb2xvcj0iIzhBNjAxQyIvPgogICAgICA8c3RvcCBvZmZzZXQ9IjMwJSIgc3RvcC1jb2xvcj0iI0Y4REU5QSIvPgogICAgICA8c3RvcCBvZmZzZXQ9IjU4JSIgc3RvcC1jb2xvcj0iI0M4OTMzMyIvPgogICAgICA8c3RvcCBvZmZzZXQ9Ijg1JSIgc3RvcC1jb2xvcj0iIzZFNDkxMiIvPgogICAgICA8c3RvcCBvZmZzZXQ9IjEwMCUiIHN0b3AtY29sb3I9IiNERkIyNTQiLz4KICAgIDwvbGluZWFyR3JhZGllbnQ+CiAgICA8bGluZWFyR3JhZGllbnQgaWQ9ImJyYXNzLWF4bGUiIHgxPSI2MCIgeTE9Ijc2IiB4Mj0iNjgiIHkyPSIxMTYiIGdyYWRpZW50VW5pdHM9InVzZXJTcGFjZU9uVXNlIj4KICAgICAgPHN0b3Agb2Zmc2V0PSIwJSIgc3RvcC1jb2xvcj0iI0Y4REU5QSIvPgogICAgICA8c3RvcCBvZmZzZXQ9IjUwJSIgc3RvcC1jb2xvcj0iI0I4ODYyRCIvPgogICAgICA8c3RvcCBvZmZzZXQ9IjEwMCUiIHN0b3AtY29sb3I9IiM3MDRCMTQiLz4KICAgIDwvbGluZWFyR3JhZGllbnQ+CiAgPC9kZWZzPgoKICA8IS0tIEV4Y2xhbWF0aW9uIGJhcjogQW50aWdyYXZpdHkgYmx1ZSB3aXRoIGxvY2FsaXplZCBib3R0b20tcmlnaHQgcmVkIGdyYWRpZW50IC0tPgogIDxwYXRoIGQ9Ik01MSAyNCBDNTEgMTYgNTYuNSAxMSA2NCAxMSBDNzEuNSAxMSA3NyAxNiA3NyAyNCBMNzIuNSA2MCBDNzIgNjUuNSA2OC41IDY5IDY0IDY5IEM1OS41IDY5IDU2IDY1LjUgNTUuNSA2MCBaIiBmaWxsPSJ1cmwoI2FneXJvLWJsdWUpIi8+CiAgPHBhdGggZD0iTTUxIDI0IEM1MSAxNiA1Ni41IDExIDY0IDExIEM3MS41IDExIDc3IDE2IDc3IDI0IEw3Mi41IDYwIEM3MiA2NS41IDY4LjUgNjkgNjQgNjkgQzU5LjUgNjkgNTYgNjUuNSA1NS41IDYwIFoiIGZpbGw9InVybCgjYWd5cm8tcmVkLWJsb29tKSIvPgogIDxwYXRoIGQ9Ik01NiAyMyBDNTYgMTguNSA1OSAxNS41IDYyLjUgMTUuNSIgc3Ryb2tlPSIjREJFQUZFIiBzdHJva2Utb3BhY2l0eT0iMC41NSIgc3Ryb2tlLXdpZHRoPSIyLjIiIHN0cm9rZS1saW5lY2FwPSJyb3VuZCIvPgoKICA8IS0tIEFudGlxdWUgdmludGFnZSBicmFzcyBtZWNoYW5pY2FsIGd5cm9zY29wZSBkb3QgLS0+CiAgPGc+CiAgICA8IS0tIFRvcCBhbmQgYm90dG9tIHBpdm90IHRydW5uaW9uIHBpbnMgLS0+CiAgICA8cmVjdCB4PSI2MS44IiB5PSI3NC41IiB3aWR0aD0iNC40IiBoZWlnaHQ9IjUiIHJ4PSIxLjIiIGZpbGw9InVybCgjYnJhc3MtYXhsZSkiLz4KICAgIDxyZWN0IHg9IjYxLjgiIHk9IjExMi41IiB3aWR0aD0iNC40IiBoZWlnaHQ9IjUiIHJ4PSIxLjIiIGZpbGw9InVybCgjYnJhc3MtYXhsZSkiLz4KICAgIDwhLS0gT3V0ZXIgbWVyaWRpYW4gZ2ltYmFsIHJpbmcgLS0+CiAgICA8Y2lyY2xlIGN4PSI2NCIgY3k9Ijk2IiByPSIxOC41IiBzdHJva2U9InVybCgjYnJhc3Mtb3V0ZXIpIiBzdHJva2Utd2lkdGg9IjQiLz4KICAgIDxjaXJjbGUgY3g9IjY0IiBjeT0iOTYiIHI9IjE4LjUiIHN0cm9rZT0iIzVBM0IwRSIgc3Ryb2tlLW9wYWNpdHk9IjAuNDUiIHN0cm9rZS13aWR0aD0iMC45Ii8+CiAgICA8IS0tIExlZnQvcmlnaHQgaW5uZXIgYXhsZSBwaXZvdCBzY3Jld3MgLS0+CiAgICA8Y2lyY2xlIGN4PSI0NS41IiBjeT0iOTYiIHI9IjIuMiIgZmlsbD0iI0Y1RDM4NCIgc3Ryb2tlPSIjNkU0OTEyIiBzdHJva2Utd2lkdGg9IjAuOCIvPgogICAgPGNpcmNsZSBjeD0iODIuNSIgY3k9Ijk2IiByPSIyLjIiIGZpbGw9IiNGNUQzODQiIHN0cm9rZT0iIzZFNDkxMiIgc3Ryb2tlLXdpZHRoPSIwLjgiLz4KICAgIDwhLS0gVmVydGljYWwgc3Bpbm5pbmcgc3BpbmRsZSBheGxlIC0tPgogICAgPGxpbmUgeDE9IjY0IiB5MT0iNzkiIHgyPSI2NCIgeTI9IjExMyIgc3Ryb2tlPSJ1cmwoI2JyYXNzLWF4bGUpIiBzdHJva2Utd2lkdGg9IjMuMiIgc3Ryb2tlLWxpbmVjYXA9InJvdW5kIi8+CiAgICA8IS0tIFRpbHRlZCBpbm5lciBicmFzcyBtZXJpZGlhbiBhcmMgLS0+CiAgICA8ZWxsaXBzZSBjeD0iNjQiIGN5PSI5NiIgcng9IjE1IiByeT0iNS41IiB0cmFuc2Zvcm09InJvdGF0ZSgtMTIgNjQgOTYpIiBzdHJva2U9IiM3MDRCMTQiIHN0cm9rZS13aWR0aD0iMS40IiBzdHJva2Utb3BhY2l0eT0iMC42NSIvPgogICAgPCEtLSBIZWF2eSBtYWNoaW5lZCBicmFzcyBmbHl3aGVlbCByb3RvciBkaXNjIC0tPgogICAgPGVsbGlwc2UgY3g9IjY0IiBjeT0iOTcuNSIgcng9IjE1LjgiIHJ5PSI1LjgiIHRyYW5zZm9ybT0icm90YXRlKC0xMiA2NCA5Ny41KSIgZmlsbD0iIzVDM0QxMCIvPgogICAgPGVsbGlwc2UgY3g9IjY0IiBjeT0iOTUuMiIgcng9IjE1LjgiIHJ5PSI1LjgiIHRyYW5zZm9ybT0icm90YXRlKC0xMiA2NCA5NS4yKSIgZmlsbD0idXJsKCNicmFzcy1kaXNjKSIgc3Ryb2tlPSIjNUEzQjBFIiBzdHJva2Utd2lkdGg9IjAuOSIvPgogICAgPCEtLSBNYWNoaW5lZCBjb25jZW50cmljIGxhdGhlIGdyb292ZSBvbiBmbHl3aGVlbCAtLT4KICAgIDxlbGxpcHNlIGN4PSI2NCIgY3k9Ijk1LjIiIHJ4PSIxMC4yIiByeT0iMy42IiB0cmFuc2Zvcm09InJvdGF0ZSgtMTIgNjQgOTUuMikiIHN0cm9rZT0iIzZFNDkxMiIgc3Ryb2tlLW9wYWNpdHk9IjAuNTUiIHN0cm9rZS13aWR0aD0iMC45Ii8+CiAgICA8IS0tIFVwcGVyIHNwaW5kbGUgYm9zcyAmIGNhcCBudXQgLS0+CiAgICA8ZWxsaXBzZSBjeD0iNjQiIGN5PSI5NC41IiByeD0iNC4yIiByeT0iMi4yIiB0cmFuc2Zvcm09InJvdGF0ZSgtMTIgNjQgOTQuNSkiIGZpbGw9IiNGOERFOUEiIHN0cm9rZT0iIzZFNDkxMiIgc3Ryb2tlLXdpZHRoPSIwLjgiLz4KICAgIDxjaXJjbGUgY3g9IjY0IiBjeT0iNzkuNSIgcj0iMi40IiBmaWxsPSIjRjhERTlBIiBzdHJva2U9IiM2RTQ5MTIiIHN0cm9rZS13aWR0aD0iMC44Ii8+CiAgICA8Y2lyY2xlIGN4PSI2NCIgY3k9IjExMi41IiByPSIyLjQiIGZpbGw9IiNFNUI5NUMiIHN0cm9rZT0iIzZFNDkxMiIgc3Ryb2tlLXdpZHRoPSIwLjgiLz4KICA8L2c+Cjwvc3ZnPgo=';
 const AGYRO_ICONS = [{ src: AGYRO_ICON_DATA_URI, mimeType: 'image/svg+xml', sizes: ['any'] }];
 const log = (...a) => process.stderr.write('[router] ' + redactSecrets(a.join(' '), [...KNOWN_SECRETS]) + '\n');
 const KNOWN_SECRETS = new Set();
@@ -77,7 +81,8 @@ const TOOLS = [
     name: 'delegate_smart_task',
     description:
       'Deleguj zadanie kodowania do taniego zewnętrznego agenta. Kaskada: Command Code ACP -> FreeLLMAPI fusion -> auto -> pozostałe trasy z models.json. ' +
-      `Jeśli wynik zaczyna się od "${MARKER}", NIE zgaduj: podejmij decyzję i wywołaj to narzędzie ponownie z resume_session_id + decision_reply.`,
+      `Jeśli wynik zaczyna się od "${MARKER}", NIE zgaduj: podejmij decyzję i wywołaj to narzędzie ponownie z resume_session_id + decision_reply. ` +
+      'Call get_router_capabilities once per session to see live healthy routes, plan-limit headroom, and optimal tier/tool recommendations. Health-aware pre-flight filtering automatically skips unset keys, missing CLIs, and degraded routes.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -213,6 +218,38 @@ const TOOLS = [
       },
     },
     _meta: { ui: { visibility: ['app'] } },
+  },
+  {
+    name: 'get_router_capabilities',
+    description:
+      'Returns live operational capabilities of agyro: healthy ready routes per tier, cooldowns, plan-limit headroom (Google Pro credits, Gemini CLI 24h cap, Colab Pro CCU cap), optional Pro lanes (batch/cache/CLI/colab), and recommended workload routing matrix. Call once per session before delegating to choose the optimal route autonomously.',
+    inputSchema: { type: 'object', properties: {} },
+  },
+  {
+    name: 'gemini_pro_action',
+    description:
+      'Optional Google AI Pro helpers with hard plan-limit guardrails (gracefully returns unavailable when keys/CLIs are absent; zero mandatory Pro dependency). Actions: batch_submit, batch_status, cache_create, cache_generate, cache_delete, gemini_cli_qa, log_colab_ccu.',
+    inputSchema: {
+      type: 'object',
+      required: ['action'],
+      properties: {
+        action: { type: 'string', enum: ['batch_submit', 'batch_status', 'cache_create', 'cache_generate', 'cache_delete', 'gemini_cli_qa', 'log_colab_ccu'] },
+        model: { type: 'string' },
+        requests: { type: 'array' },
+        name: { type: 'string' },
+        contents: { type: 'array' },
+        systemInstruction: { type: 'object' },
+        ttlSeconds: { type: 'number' },
+        displayName: { type: 'string' },
+        cachedContent: { type: 'string' },
+        prompt: { type: 'string' },
+        cwd: { type: 'string' },
+        gpu: { type: 'string' },
+        minutes: { type: 'number' },
+        ccu: { type: 'number' },
+        note: { type: 'string' },
+      },
+    },
   },
 ];
 
@@ -495,6 +532,10 @@ async function delegate(args) {
 
   const effectiveTier = args.tier || (imagePaths.length ? 'multimodal' : 'auto');
   const activeCooldowns = getAllCooldowns();
+  const enginesAvailable = computeEnginesAvailable(cfg);
+  const preflightOpts = args.preferred_model
+    ? {}
+    : { healthStats: computeRouteHealthMap(), checkKeys: true, enginesAvailable };
   const routesWithoutCooldown = selectRoutes(cfg, {
     preferredModel: args.preferred_model,
     mode: args.mode || 'auto',
@@ -503,6 +544,7 @@ async function delegate(args) {
     strictTier: args.strict_tier === true,
     confidentialOnly: args.confidential_only === true,
     hasImages: imagePaths.length > 0,
+    ...preflightOpts,
   });
   let routes = selectRoutes(cfg, {
     preferredModel: args.preferred_model,
@@ -513,6 +555,7 @@ async function delegate(args) {
     confidentialOnly: args.confidential_only === true,
     hasImages: imagePaths.length > 0,
     cooldowns: activeCooldowns,
+    ...preflightOpts,
   });
   if (!routes.length) return text('Brak pasujących, włączonych tras w models.json.', true);
 
@@ -1060,6 +1103,18 @@ function header(route, attempts, r = {}, progressPath = null, snapshotRef = null
   return h + '\n';
 }
 
+function computeEnginesAvailable(cfg) {
+  const enginesAvailable = {};
+  for (const name of Object.keys(cfg.acpEngines || { commandcode: cfg.acp })) {
+    const engine = resolveAcpEngine(cfg, name);
+    enginesAvailable[name] = Boolean(engine.cliScript && fs.existsSync(engine.cliScript));
+  }
+  if (!Object.keys(enginesAvailable).length) {
+    enginesAvailable.commandcode = Boolean(cfg.acp?.cliScript && fs.existsSync(cfg.acp.cliScript));
+  }
+  return enginesAvailable;
+}
+
 // Secret-free snapshot (only env var NAMES + booleans).
 async function buildRouterState() {
   const cfg = loadConfig(CONFIG_PATH);
@@ -1082,14 +1137,7 @@ async function buildRouterState() {
       defaultContextWindow: r.defaultContextWindow || null,
     });
   }
-  const enginesAvailable = {};
-  for (const name of Object.keys(cfg.acpEngines || { commandcode: cfg.acp })) {
-    const engine = resolveAcpEngine(cfg, name);
-    enginesAvailable[name] = Boolean(engine.cliScript && fs.existsSync(engine.cliScript));
-  }
-  if (!Object.keys(enginesAvailable).length) {
-    enginesAvailable.commandcode = Boolean(cfg.acp.cliScript && fs.existsSync(cfg.acp.cliScript));
-  }
+  const enginesAvailable = computeEnginesAvailable(cfg);
   const tiers = {};
   for (const name of TIER_NAMES) {
     const t = cfg.tiers?.[name];
@@ -1103,6 +1151,8 @@ async function buildRouterState() {
     };
   }
   const usageToday = readUsageSummary({ period: 'today' });
+  const svc = detectOptionalServices(cfg);
+  const proMode = (svc.geminiApiKey && svc.geminiCli) ? 'active' : ((svc.geminiApiKey || svc.geminiCli || svc.colabMcp || svc.gcloud || svc.firebase) ? 'partial' : 'standalone');
   return {
     configPath: CONFIG_PATH,
     configFileUri: 'file:///' + CONFIG_PATH.replace(/\\/g, '/'),
@@ -1120,7 +1170,67 @@ async function buildRouterState() {
     cooldowns: getAllCooldowns(),
     usageToday: usageToday.totals,
     budgets: computeAllMonthlyCosts(cfg),
+    planGuardrails: computePlanGuardrailsStatus(cfg),
+    proServices: svc,
+    proMode,
   };
+}
+
+async function handleGeminiProAction(a) {
+  const cfg = loadConfig(CONFIG_PATH);
+  const action = String(a?.action || '').trim();
+  let res;
+  try {
+    switch (action) {
+      case 'batch_submit':
+        res = await submitGeminiBatch({ cfg, model: a.model, requests: a.requests });
+        break;
+      case 'batch_status':
+        res = await getGeminiBatchStatus({ name: a.name });
+        break;
+      case 'cache_create':
+        res = await createGeminiCache({
+          cfg,
+          model: a.model,
+          contents: a.contents,
+          systemInstruction: a.systemInstruction,
+          ttlSeconds: a.ttlSeconds,
+          displayName: a.displayName,
+        });
+        break;
+      case 'cache_generate':
+        res = await generateWithGeminiCache({
+          cfg,
+          model: a.model,
+          cachedContent: a.cachedContent,
+          prompt: a.prompt,
+        });
+        break;
+      case 'cache_delete':
+        res = await deleteGeminiCache({ name: a.name });
+        break;
+      case 'gemini_cli_qa':
+        if (a.cwd && !fs.existsSync(a.cwd)) {
+          res = { ok: false, error: `cwd does not exist: ${a.cwd}` };
+        } else {
+          res = await runGeminiCliReadonly({ cfg, prompt: a.prompt, cwd: a.cwd });
+        }
+        break;
+      case 'log_colab_ccu':
+        res = recordColabCcuUsage({ cfg, gpu: a.gpu, minutes: a.minutes, ccu: a.ccu, note: a.note });
+        break;
+      default:
+        res = { ok: false, error: `Unknown gemini_pro_action: ${action}` };
+    }
+  } catch (e) {
+    res = { ok: false, error: e?.message || String(e) };
+  }
+  const statusTag = res?.ok ? 'OK' : (res?.unavailable ? 'UNAVAILABLE' : (res?.blocked ? 'BLOCKED' : (res?.disabled ? 'DISABLED' : 'ERROR')));
+  const detail = res?.reason || res?.error || res?.fallbackHint || res?.name || (res?.text ? String(res.text).slice(0, 240) : '');
+  const summary = `gemini_pro_action(${action}): ${statusTag}${detail ? ` — ${detail}` : ''}`;
+  const isError = Boolean(!res?.ok && !res?.unavailable && !res?.blocked && !res?.disabled);
+  const safeJson = redactSecrets(JSON.stringify(res, null, 2), secretValuesForConfig(cfg));
+  return withState(`${summary}\n\n${safeJson}`, res, isError);
 }
 
 async function listModels() {
@@ -1416,13 +1526,29 @@ async function handle(msg) {
       case 'ping':
         return reply({});
       case 'resources/list':
-        return reply({ resources: [{ uri: APP_URI, name: 'agyro UI', description: 'Panel GUI do podglądu, testowania i zarządzania modelami Smart Hybrid Router.', mimeType: APP_MIME, icons: AGYRO_ICONS, _meta: { ui: { prefersBorder: false } } }] });
+        return reply({
+          resources: [
+            { uri: APP_URI, name: 'agyro UI', description: 'Panel GUI do podglądu, testowania i zarządzania modelami Smart Hybrid Router.', mimeType: APP_MIME, icons: AGYRO_ICONS, _meta: { ui: { prefersBorder: false } } },
+            { uri: CAPABILITIES_URI, name: 'agyro capabilities', description: 'Live operational capabilities, healthy routes per tier, plan-limit guardrails, optional Pro tools, and routing matrix.', mimeType: 'application/json', icons: AGYRO_ICONS },
+          ],
+        });
       case 'resources/templates/list':
         return reply({ resourceTemplates: [] });
       case 'resources/read': {
-        if (params.uri !== APP_URI) return fail(-32602, `Unknown resource: ${params.uri}`);
-        const html = fs.readFileSync(APP_HTML_PATH, 'utf8');
-        return reply({ contents: [{ uri: APP_URI, mimeType: APP_MIME, text: html, _meta: { ui: { prefersBorder: false } } }] });
+        if (params.uri === APP_URI) {
+          const html = fs.readFileSync(APP_HTML_PATH, 'utf8');
+          return reply({ contents: [{ uri: APP_URI, mimeType: APP_MIME, text: html, _meta: { ui: { prefersBorder: false } } }] });
+        }
+        if (params.uri === CAPABILITIES_URI) {
+          const cfg = loadConfig(CONFIG_PATH);
+          const report = buildCapabilitiesReport(cfg, {
+            enginesAvailable: computeEnginesAvailable(cfg),
+            cooldowns: getAllCooldowns(),
+            healthStats: computeRouteHealthMap(),
+          });
+          return reply({ contents: [{ uri: CAPABILITIES_URI, mimeType: 'application/json', text: JSON.stringify(report, null, 2) }] });
+        }
+        return fail(-32602, `Unknown resource: ${params.uri}`);
       }
       case 'tools/list':
         return reply({ tools: TOOLS });
@@ -1477,6 +1603,18 @@ async function handle(msg) {
           const balances = a.refresh_balances ? await fetchExternalBalances({ force: false }) : null;
           const st = await buildRouterState();
           return reply(withState(formatUsageMarkdown(summary, balances, st.budgets), { ...st, usageReport: summary, externalBalances: balances }));
+        }
+        if (params.name === 'get_router_capabilities') {
+          const cfg = loadConfig(CONFIG_PATH);
+          const report = buildCapabilitiesReport(cfg, {
+            enginesAvailable: computeEnginesAvailable(cfg),
+            cooldowns: getAllCooldowns(),
+            healthStats: computeRouteHealthMap(),
+          });
+          return reply(withState(report.markdown, report));
+        }
+        if (params.name === 'gemini_pro_action') {
+          return reply(await handleGeminiProAction(a));
         }
         return fail(-32602, `Unknown tool: ${params.name}`);
       }

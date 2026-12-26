@@ -65,3 +65,11 @@ table.utbl th { font-size: 11px; color: var(--color-text-secondary, #555); }
 .key-note { font-size: 11px; color: var(--color-text-secondary, #555); line-height: 1.35; }
 .key-card-foot { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: auto; padding-top: 2px; }
 .env-badge { font-family: ui-monospace, Consolas, monospace; font-size: 10px; padding: 1px 6px; border-radius: 4px; border: 1px solid var(--color-border-primary, #d0d0d0); background: var(--color-background-secondary, #f5f5f5); color: var(--color-text-secondary, #555); }
+.guardrails-card { border: 1px solid var(--color-border-primary, #d0d0d0); border-radius: 8px; padding: 8px 10px; margin-bottom: 10px; background: var(--color-background-secondary, #fafafa); display: flex; flex-direction: column; gap: 6px; }
+.guardrails-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.guardrail-row { display: flex; flex-direction: column; gap: 3px; }
+.guardrail-meta { display: flex; align-items: center; justify-content: space-between; font-size: 11px; color: var(--color-text-secondary, #555); }
+.guardrail-bar { width: 100%; height: 7px; border-radius: 4px; background: var(--color-border-primary, #d0d0d0); overflow: hidden; }
+.guardrail-fill { height: 100%; background: var(--color-text-success, #1a7f37); transition: width .25s ease; }
+.guardrail-fill.warn { background: var(--color-text-warning, #b26a00); }
+.guardrail-fill.blocked { background: var(--color-text-danger, #c62828); }

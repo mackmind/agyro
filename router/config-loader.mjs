@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import { getPlanLimits } from './plan-guardrails.mjs';
 
 export function normalizeKey(str) {
   return String(str ?? '').toLowerCase().replace(/[\s\-._\/\\:]+/g, '');
@@ -34,6 +35,13 @@ function mergeLocalOverlay(cfg, local) {
     for (const [tierName, tierCfg] of Object.entries(local.tiers)) {
       if (!isPlainObject(tierCfg)) continue;
       cfg.tiers[tierName] = { ...(isPlainObject(cfg.tiers[tierName]) ? cfg.tiers[tierName] : {}), ...tierCfg };
+    }
+  }
+  if (isPlainObject(local.planLimits)) {
+    if (!isPlainObject(cfg.planLimits)) cfg.planLimits = {};
+    for (const [section, sectionCfg] of Object.entries(local.planLimits)) {
+      if (!isPlainObject(sectionCfg)) continue;
+      cfg.planLimits[section] = { ...(isPlainObject(cfg.planLimits[section]) ? cfg.planLimits[section] : {}), ...sectionCfg };
     }
   }
   if (Array.isArray(local.cascade)) {
@@ -145,6 +153,8 @@ export function loadConfig(configPath) {
       }
     }
   }
+  // Attach defaults gently: cfg.planLimits values win, missing nested keys filled.
+  cfg.planLimits = getPlanLimits(cfg);
   return cfg;
 }
 
@@ -206,6 +216,9 @@ export function selectRoutes(cfg, {
   excludeFamily = null,
   hasImages = false,
   cooldowns = null,
+  healthStats = null,
+  checkKeys = false,
+  enginesAvailable = null,
 } = {}) {
   const byId = new Map(cfg.cascade.map((r) => [r.id, r]));
   let effectiveTier = tier;
@@ -256,6 +269,18 @@ export function selectRoutes(cfg, {
     if (diffFamily.length) routes = diffFamily;
   }
 
+  if (checkKeys) {
+    routes = routes.filter((r) => !(r.type === 'openai_chat' && r.apiKeyEnv && !process.env[r.apiKeyEnv]));
+  }
+
+  if (enginesAvailable && typeof enginesAvailable === 'object') {
+    routes = routes.filter((r) => {
+      if (r.type !== 'acp') return true;
+      const eng = r.engine || 'commandcode';
+      return enginesAvailable[eng] !== false;
+    });
+  }
+
   const p = normalizeKey(preferredModel);
   if (p) {
     const hit = routes.filter((r) => routeMatches(r, p));
@@ -276,6 +301,14 @@ export function selectRoutes(cfg, {
     }
     // Prefer healthy first, then soft rate-limited; skip auth_expired/quota unless nothing else exists.
     routes = healthy.length || softCooled.length ? [...healthy, ...softCooled] : hardBlocked;
+  }
+
+  if (healthStats && typeof healthStats === 'object' && !preferredModel) {
+    const degradedRank = (r) => {
+      const st = healthStats[r.id];
+      return (st?.degraded || (Number(st?.consecutiveFailures) || 0) >= 3) ? 1 : 0;
+    };
+    routes = [...routes].sort((a, b) => degradedRank(a) - degradedRank(b));
   }
 
   return routes;

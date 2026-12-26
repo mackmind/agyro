@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
+  <defs>
+    <linearGradient id="fb-grad" x1="2" y1="2" x2="22" y2="22" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#10B981"/>
+      <stop offset="100%" stop-color="#059669"/>
+    </linearGradient>
+  </defs>
+  <rect x="2" y="2" width="20" height="20" rx="5.5" fill="url(#fb-grad)"/>
+  <path d="M13.2 5L7.5 13H12L10.8 19L16.5 11H12L13.2 5Z" fill="#ECFDF5" stroke="#ECFDF5" stroke-width="0.6" stroke-linejoin="round"/>
+</svg>

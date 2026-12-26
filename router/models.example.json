@@ -1144,5 +1144,35 @@
         }
       }
     }
+  },
+  "planLimits": {
+    "googleCredits": {
+      "monthlyLimitUsd": 10,
+      "warnAtPct": 80,
+      "softBlockAtPct": 100,
+      "plnRate": 4
+    },
+    "geminiCli": {
+      "enabled": true,
+      "dailyLimit": 1200,
+      "warnAtPct": 80,
+      "softBlockAtPct": 100,
+      "bin": "gemini"
+    },
+    "colabPro": {
+      "enabled": true,
+      "monthlyLimitCcu": 180,
+      "warnAtPct": 80,
+      "softBlockAtPct": 100
+    },
+    "geminiBatch": {
+      "enabled": true,
+      "discountFactor": 0.5
+    },
+    "geminiCache": {
+      "enabled": true,
+      "defaultTtlSeconds": 1800,
+      "maxTtlSeconds": 7200
+    }
   }
 }

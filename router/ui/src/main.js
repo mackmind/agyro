@@ -267,7 +267,35 @@ function usageView() {
   if (otherBudgetLines) {
     geminiHtml += `<div class="recent" style="margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--color-border-primary, #d0d0d0);"><strong>${esc(T('family_costs'))}</strong>${otherBudgetLines}</div>`;
   }
-  return bar + kpis + rows + balHtml + geminiHtml;
+  const pg = S.state?.planGuardrails;
+  const proMode = S.state?.proMode || 'standalone';
+  let guardrailsHtml = '';
+  if (pg) {
+    const modeKey = proMode === 'active' ? 'pro_mode_active' : (proMode === 'partial' ? 'pro_mode_partial' : 'pro_mode_standalone');
+    const modeCls = proMode === 'active' ? 'ok' : (proMode === 'partial' ? 'info' : '');
+    const renderMeter = (labelKey, pctRaw, valueText, { warn = false, blocked = false, enabled = true } = {}) => {
+      const pct = Math.min(Math.max(Number(pctRaw) || 0, 0), 100);
+      const fillCls = (blocked || pct >= 100) ? 'blocked' : ((warn || pct >= 80) ? 'warn' : '');
+      const statusText = enabled ? `${esc(valueText)} (${pct.toFixed(0)}%)` : `${esc(valueText)} · ${esc(T('guard_disabled'))}`;
+      return `<div class="guardrail-row">
+        <div class="guardrail-meta"><span>${esc(T(labelKey))}</span><span>${statusText}</span></div>
+        <div class="guardrail-bar"><div class="guardrail-fill ${fillCls}" style="width:${pct.toFixed(1)}%"></div></div>
+      </div>`;
+    };
+    const gc = pg.googleCredits || {};
+    const cli = pg.geminiCli || {};
+    const colab = pg.colabPro || {};
+    guardrailsHtml = `<div class="guardrails-card">
+      <div class="guardrails-head">
+        <strong>${esc(T('guardrails_title'))}</strong>
+        <span class="pill ${modeCls}">${esc(T(modeKey))}</span>
+      </div>
+      ${renderMeter('guard_google_credits', gc.pct, `$${Number(gc.spentUsd || 0).toFixed(2)} / $${Number(gc.limitUsd || 0).toFixed(2)}`, gc)}
+      ${renderMeter('guard_gemini_cli', cli.pct, `${Number(cli.used24h || 0)} / ${Number(cli.dailyLimit || 0)}`, cli)}
+      ${renderMeter('guard_colab_pro', colab.pct, `${Number(colab.usedCcu || 0).toFixed(1)} / ${Number(colab.limitCcu || 0)}`, colab)}
+    </div>`;
+  }
+  return bar + guardrailsHtml + kpis + rows + balHtml + geminiHtml;
 }
 
 const KEY_PROVIDERS = [

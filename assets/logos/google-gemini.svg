@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
+  <defs>
+    <linearGradient id="gemini-grad" x1="3" y1="3" x2="21" y2="21" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#3B82F6"/>
+      <stop offset="52%" stop-color="#8B5CF6"/>
+      <stop offset="100%" stop-color="#EF4444"/>
+    </linearGradient>
+    <linearGradient id="gemini-sub" x1="16" y1="3" x2="21" y2="8" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#60A5FA"/>
+      <stop offset="100%" stop-color="#F87171"/>
+    </linearGradient>
+  </defs>
+  <path d="M11.5 2C11.5 7.25 15.75 11.5 21 11.5C15.75 11.5 11.5 15.75 11.5 21C11.5 15.75 7.25 11.5 2 11.5C7.25 11.5 11.5 7.25 11.5 2Z" fill="url(#gemini-grad)"/>
+  <path d="M18.5 2.5C18.5 4.16 19.84 5.5 21.5 5.5C19.84 5.5 18.5 6.84 18.5 8.5C18.5 6.84 17.16 5.5 15.5 5.5C17.16 5.5 18.5 4.16 18.5 2.5Z" fill="url(#gemini-sub)"/>
+</svg>
