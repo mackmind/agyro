@@ -141,14 +141,39 @@ function sendChunk(sessionId, text) {
   });
 }
 
+function sendHeartbeat(sessionId, meta = {}) {
+  emit({
+    jsonrpc: "2.0",
+    method: "session/update",
+    params: {
+      sessionId,
+      update: { sessionUpdate: "heartbeat", ...meta },
+    },
+  });
+}
+
+function isAuthErrorText(msg) {
+  return /\b(not signed in|sign in|unauthenticated|unauthorized|login required|session expired|auth.*invalid|401)\b/i.test(String(msg || ""));
+}
+
 async function handleMessage(msg) {
   const { id, method, params = {} } = msg;
 
   if (method === "initialize") {
     await ensureMcpReady();
+    // Fast auth probe so signed-out Freebuff fails in <3s instead of stalling 90s.
+    try {
+      const st = await callTool("freebuff_status", {});
+      if (st && (st.authenticated === false || st.authorization === "unauthenticated" || st.authorization === "expired" || st.signedIn === false)) {
+        throw new Error("not signed in (freebuff CLI session expired or unauthenticated)");
+      }
+    } catch (e) {
+      if (isAuthErrorText(e?.message)) throw e;
+      // Ignore -32601 / missing tool on older mocks or versions.
+    }
     return reply(id, {
       protocolVersion: 1,
-      agentInfo: { name: "freebuff-acp-shim", version: "1.0.0" },
+      agentInfo: { name: "freebuff-acp-shim", version: "3.0.0" },
       agentCapabilities: {
         promptCapabilities: { image: false, audio: false, embeddedContext: false },
         loadSession: false,
@@ -186,11 +211,68 @@ async function handleMessage(msg) {
       .trim();
     if (!promptText) return replyError(id, -32602, "Empty prompt");
 
-    const turn = await callTool("run_turn", {
-      sessionId: sess.fbSessionId,
-      text: promptText,
-    });
-    sess.activeTurnId = turn.turnId || null;
+    let turn = null;
+    try {
+      // Prefer async send_message + watch_turn streaming loop so acp-client receives live heartbeats.
+      const queued = await callTool("send_message", { sessionId: sess.fbSessionId, text: promptText });
+      const turnId = queued?.turnId;
+      if (!turnId) {
+        turn = queued;
+      } else {
+        sess.activeTurnId = turnId;
+        let afterSequence = 0;
+        const terminal = new Set(["completed", "done", "succeeded", "failed", "error", "cancelled"]);
+        const hbTimer = setInterval(() => sendHeartbeat(sid, { turnId }), 20000);
+        hbTimer.unref?.();
+        try {
+          for (let iter = 0; iter < 120; iter++) {
+            const snap = await callTool("watch_turn", { turnId, afterSequence, timeoutMs: 20000 });
+            if (typeof snap?.lastSequence === "number" && snap.lastSequence > afterSequence) {
+              afterSequence = snap.lastSequence;
+            } else if (Array.isArray(snap?.events) && snap.events.length) {
+              const lastSeq = snap.events[snap.events.length - 1]?.sequence;
+              if (typeof lastSeq === "number" && lastSeq > afterSequence) afterSequence = lastSeq;
+            }
+            sendHeartbeat(sid, { turnId, state: snap?.state || "running" });
+            if (Array.isArray(snap?.events)) {
+              for (const ev of snap.events) {
+                const txt = ev?.delta || ev?.text || ev?.content?.text;
+                if (typeof txt === "string" && txt && (ev?.type === "assistant_delta" || ev?.type === "text")) {
+                  sendChunk(sid, txt);
+                }
+              }
+            }
+            const state = String(snap?.state || snap?.status || "").toLowerCase();
+            if (terminal.has(state)) {
+              turn = snap;
+              break;
+            }
+          }
+          if (!turn) {
+            turn = await callTool("get_turn", { turnId }).catch(() => ({ state: "failed", error: "watch_turn exhausted" }));
+          }
+        } finally {
+          clearInterval(hbTimer);
+        }
+      }
+    } catch (e) {
+      if (isAuthErrorText(e?.message)) throw new Error(`not signed in: ${e.message}`);
+      const unsupported = /unknown tool|not found|-32601|method not found/i.test(String(e?.message || ""));
+      if (!unsupported) throw e;
+      // Fallback for older freebuff-mcp versions/mocks that only implement blocking run_turn.
+      const hb = setInterval(() => sendHeartbeat(sid), 20000);
+      hb.unref?.();
+      try {
+        turn = await callTool("run_turn", { sessionId: sess.fbSessionId, text: promptText });
+      } finally {
+        clearInterval(hb);
+      }
+    }
+    sess.activeTurnId = turn?.turnId || sess.activeTurnId || null;
+    if (String(turn?.state || "").toLowerCase() === "failed" || String(turn?.state || "").toLowerCase() === "error") {
+      const errMsg = turn?.error || turn?.result?.error || turn?.message || "Freebuff turn failed";
+      throw new Error(isAuthErrorText(errMsg) ? `not signed in: ${errMsg}` : errMsg);
+    }
 
     const output =
       turn?.result?.output ||
@@ -199,7 +281,7 @@ async function handleMessage(msg) {
       (typeof turn === "string" ? turn : "");
 
     if (output) sendChunk(sid, output);
-    if (turn.state === "cancelled") return reply(id, { stopReason: "cancelled" });
+    if (turn?.state === "cancelled") return reply(id, { stopReason: "cancelled" });
     return reply(id, { stopReason: "end_turn" });
   }
 

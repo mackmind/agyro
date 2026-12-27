@@ -8,16 +8,25 @@ export const ROUTER_MCP_NAME = 'agyro';
 export const ROUTER_MCP_NAMES = new Set(['agyro', 'agyro_router', 'agyro_agyro', 'smart-hybrid-router']);
 
 const CREATIVE_EXT_RE = /\.(png|jpe?g|webp|gif|bmp|tiff?|avif|ico|svg|psd|ai|eps|fig|sketch|xcf|mp4|mov|mkv|webm|avi|wav|mp3|flac|ogg|aac|m4a|lottie|pdf|pptx?|docx?|xlsx?|eml|msg|stl|glb|gltf|step|stp|3mf|obj|blend|fbx|dae|exr|hdr|sbsar)$/i;
+const CODE_FILE_EXT_RE = /\.(?:gd|py|rs|go|ts|tsx|js|jsx|mjs|cjs|cs|cpp|cc|cxx|h|hpp|java|kt|swift|rb|php|sh|ps1|sql|json|yaml|yml|toml|md|txt)$/i;
 
-const CREATIVE_TEXT_RE = new RegExp(
+const CREATIVE_EXPLICIT_RE = new RegExp(
   [
     // Explicit ArtCraft / Forma app & suite names
     '(?<![\\p{L}\\p{N}_])(?:artcraft|photocraft|vectorcraft|filmcraft|pdfcraft|effectcraft|anicraft|designcraft|figcraft|wordcraft|soundcraft|deckcraft|cadcraft|gridcraft|texturecraft|materialcraft|solidcraft|mailcraft|craft\\s+anything|forma(?:[-\\s]3d)?)(?![\\p{L}\\p{N}_])',
     // Creative / media / office / 3D extensions mentioned in task description
     '\\.(?:png|jpe?g|webp|gif|ico|svg|psd|pdf|pptx?|docx?|xlsx?|mp4|mov|mkv|webm|wav|mp3|flac|stl|glb|gltf|step|stp|3mf|obj|blend)(?![\\p{L}\\p{N}_])',
-    // Creative, graphics, media, office, and 3D/CAD intent keywords (PL + EN)
-    '(?<![\\p{L}\\p{N}_])(?:ikon[\\p{L}]*|icons?|logo|banner\\p{L}*|mockup\\p{L}*|miniatur\\p{L}*|thumbnail\\p{L}*|grafik\\p{L}*|obraz\\p{L}*|zdjęci\\p{L}*|retusz\\p{L}*|sprite\\p{L}*|favicon\\p{L}*|plakat\\p{L}*|ulotk\\p{L}*|wektor\\p{L}*|vector\\p{L}*|raster\\p{L}*|palet\\p{L}*|tekstur\\p{L}*|texture\\p{L}*|materiał\\p{L}*|pbr|3d|cad|mesh|blueprint\\p{L}*|render\\p{L}*|animacj\\p{L}*|animation\\p{L}*|wideo|video|montaż\\p{L}*|klip\\p{L}*|audio|dźwięk\\p{L}*|podcast\\p{L}*|prezentacj\\p{L}*|slajd\\p{L}*|slides?|arkusz\\p{L}*|spreadsheet\\p{L}*|pdf|diagram\\p{L}*|infografik\\p{L}*)(?![\\p{L}\\p{N}_])',
   ].join('|'),
+  'iu'
+);
+
+const CREATIVE_NOUN_RE = new RegExp(
+  '(?<![\\p{L}\\p{N}_])(?:ikon[\\p{L}]*|icons?|logo|banner\\p{L}*|mockup\\p{L}*|miniatur\\p{L}*|thumbnail\\p{L}*|grafik\\p{L}*|obraz\\p{L}*|zdjęci\\p{L}*|retusz\\p{L}*|sprite\\p{L}*|favicon\\p{L}*|plakat\\p{L}*|ulotk\\p{L}*|wektor\\p{L}*|vector\\p{L}*|raster\\p{L}*|palet\\p{L}*|tekstur\\p{L}*|texture\\p{L}*|materiał\\p{L}*|pbr|3d|cad|mesh|blueprint\\p{L}*|render\\p{L}*|animacj\\p{L}*|animation\\p{L}*|wideo|video|montaż\\p{L}*|klip\\p{L}*|audio|dźwięk\\p{L}*|podcast\\p{L}*|prezentacj\\p{L}*|slajd\\p{L}*|slides?|arkusz\\p{L}*|spreadsheet\\p{L}*|pdf|diagram\\p{L}*|infografik\\p{L}*)(?![\\p{L}\\p{N}_])',
+  'iu'
+);
+
+const CREATIVE_ACTION_VERB_RE = new RegExp(
+  '(?<![\\p{L}\\p{N}_])(?:stw[oó]rz|utw[oó]rz|wygeneruj|narysuj|zaprojektuj|wyrenderuj|zmontuj|wyeksportuj|przer[oó]b|wyretuszuj|przygotuj|zr[oó]b|create|generate|design|draw|render|export|compose|retouch|illustrate|model|prepare)(?![\\p{L}\\p{N}_])',
   'iu'
 );
 
@@ -39,11 +48,18 @@ function isMcpServerRunnable(server) {
 
 export function needsCreativeMcp({ taskDescription = '', filePaths = [], imagePaths = [] } = {}) {
   if (Array.isArray(imagePaths) && imagePaths.length > 0) return true;
-  if (Array.isArray(filePaths) && filePaths.some((p) => CREATIVE_EXT_RE.test(String(p || '').trim()))) {
-    return true;
-  }
+  const normalizedPaths = Array.isArray(filePaths) ? filePaths.map((p) => String(p || '').trim()).filter(Boolean) : [];
+  if (normalizedPaths.some((p) => CREATIVE_EXT_RE.test(p))) return true;
   const text = String(taskDescription || '');
-  return text.length > 0 && CREATIVE_TEXT_RE.test(text);
+  if (!text.length) return false;
+  if (CREATIVE_EXPLICIT_RE.test(text)) return true;
+  // Avoid false positives on pure code tasks (e.g. .gd/.py/.rs/.ts mentioning "render", "texture", "mesh", "audio").
+  const codeOnlyFiles = normalizedPaths.length > 0 && normalizedPaths.every((p) => CODE_FILE_EXT_RE.test(p));
+  if (!CREATIVE_NOUN_RE.test(text)) return false;
+  if (codeOnlyFiles) {
+    return false;
+  }
+  return CREATIVE_ACTION_VERB_RE.test(text);
 }
 
 export function toAcpMcpServer(name, server) {

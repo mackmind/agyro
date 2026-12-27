@@ -76,31 +76,41 @@ function extractRateLimitHeaders(headers) {
 
 // Read the body while watching for inactivity. Resolves with the text, or with
 // a stall marker when the provider goes quiet for longer than the budget.
-async function readBody(res, stallMs, onProgress, abortController = null) {
+async function readBody(res, stallMs, onProgress, abortController = null, { startTime = Date.now(), hardCapMs = 0 } = {}) {
   const streaming = /text\/event-stream/i.test(res.headers.get('content-type') || '');
   if (!streaming || !res.body) {
     const raw = await res.text();
+    const ttftMs = Date.now() - startTime;
     // Sniff mislabeled SSE responses (HTTP 200 application/json containing "data: {...}").
     if (/^\s*data:\s*\{/m.test(raw)) {
       const parsed = readSseStream(raw);
-      return { raw, streaming: true, sseText: parsed.text, sseUsage: parsed.usage, stallMs: 0 };
+      return { raw, streaming: true, sseText: parsed.text, sseUsage: parsed.usage, stallMs: 0, ttftMs };
     }
-    return { raw, streaming: false, sseText: null, sseUsage: null, stallMs: 0 };
+    return { raw, streaming: false, sseText: null, sseUsage: null, stallMs: 0, ttftMs };
   }
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
   let raw = '';
   let stalled = false;
+  let hardTimedOut = false;
   let lastCheckpoint = 0;
   let sseBuf = '';
+  let ttftMs = null;
   const sseState = createSseState();
+  const effectiveStallMs = stallMs > 0 ? stallMs : DEFAULT_STALL_MS;
   try {
     while (true) {
+      if (hardCapMs > 0 && Date.now() - startTime >= hardCapMs) {
+        hardTimedOut = true;
+        break;
+      }
+      const remainingHard = hardCapMs > 0 ? Math.max(100, hardCapMs - (Date.now() - startTime)) : effectiveStallMs;
+      const waitMs = Math.min(effectiveStallMs, remainingHard);
       // The read must be raced against the clock: a silent server leaves
       // reader.read() pending forever, so a flag alone would never be seen.
       let timer = null;
       const timeout = new Promise((resolve) => {
-        timer = setTimeout(() => resolve({ __stall: true }), stallMs);
+        timer = setTimeout(() => resolve({ __stall: true }), waitMs);
         timer.unref?.();
       });
       let chunk;
@@ -109,7 +119,11 @@ async function readBody(res, stallMs, onProgress, abortController = null) {
       } finally {
         if (timer) clearTimeout(timer);
       }
-      if (chunk?.__stall) { stalled = true; break; }
+      if (chunk?.__stall) {
+        if (hardCapMs > 0 && Date.now() - startTime >= hardCapMs) hardTimedOut = true;
+        else stalled = true;
+        break;
+      }
       if (chunk.done) break;
       const piece = decoder.decode(chunk.value, { stream: true });
       raw += piece;
@@ -119,9 +133,10 @@ async function readBody(res, stallMs, onProgress, abortController = null) {
         const line = sseBuf.slice(0, nl).replace(/\r$/, '');
         sseBuf = sseBuf.slice(nl + 1);
         consumeSseLine(line, sseState);
+        if (ttftMs === null && sseState.text.length > 0) ttftMs = Date.now() - startTime;
       }
       if (typeof onProgress === 'function') {
-        try { onProgress({ type: 'text', chars: raw.length }); } catch { /* ignore */ }
+        try { onProgress({ type: 'text', chars: raw.length, ttftMs }); } catch { /* ignore */ }
         // Rolling content checkpoint: the partial answer itself, so a stall or a
         // handoff on this route does not throw away what the model already wrote.
         if (raw.length - lastCheckpoint >= CHECKPOINT_EVERY_CHARS) {
@@ -132,8 +147,9 @@ async function readBody(res, stallMs, onProgress, abortController = null) {
       }
     }
     if (sseBuf) consumeSseLine(sseBuf.replace(/\r$/, ''), sseState);
+    if (ttftMs === null) ttftMs = Date.now() - startTime;
   } finally {
-    if (stalled) {
+    if (stalled || hardTimedOut) {
       try { abortController?.abort(); } catch { /* ignore */ }
       try { await reader.cancel(); } catch { /* ignore */ }
     }
@@ -143,7 +159,9 @@ async function readBody(res, stallMs, onProgress, abortController = null) {
     streaming: true,
     sseText: sseState.sawEvent ? sseState.text : null,
     sseUsage: sseState.usage,
-    stallMs: stalled ? stallMs : 0,
+    stallMs: stalled ? effectiveStallMs : 0,
+    hardTimedOut,
+    ttftMs,
   };
 }
 
@@ -151,6 +169,7 @@ export async function callRest({
   route, task, cwd, filePaths, imagePaths = [], reasoningEffort = 'max', maxFileChars = 400000,
   fileContextMode = 'auto', tier = 'auto', compressThresholdChars = null, targetFileChars = null,
   forceTightContext = false, stallTimeoutMs = DEFAULT_STALL_MS, onProgress = null,
+  externalSignal = null, prefixSystem = null,
 }) {
   const key = process.env[route.apiKeyEnv];
   if (!key) return { ok: false, skipped: true, reason: `Missing env var ${route.apiKeyEnv}` };
@@ -171,7 +190,14 @@ export async function callRest({
   if (packed.stats.savedChars > 0 && typeof onProgress === 'function') {
     try { onProgress({ type: 'context_pack', ...packed.stats }); } catch { /* ignore */ }
   }
-  const userText = task + packed.text + noteText;
+  // Prompt-prefix caching hygiene (W3-5): keep static system prompt + stable file context
+  // at the start of the conversation so provider prefix caches stay warm across turns.
+  const systemText = prefixSystem ? `${SYSTEM_PROMPT}\n\n${prefixSystem}` : SYSTEM_PROMPT;
+  const userPrefix = packed.text ? `${packed.text.trimStart()}\n\n` : '';
+  const userText = `${userPrefix}${task}${noteText}`;
+  const systemMsg = route.cacheControl
+    ? { role: 'system', content: [{ type: 'text', text: systemText, cache_control: { type: 'ephemeral' } }] }
+    : { role: 'system', content: systemText };
   const content = images.length
     ? [
       { type: 'text', text: userText },
@@ -182,18 +208,30 @@ export async function callRest({
   const body = {
     model: route.model,
     messages: [
-      { role: 'system', content: SYSTEM_PROMPT },
+      systemMsg,
       { role: 'user', content },
     ],
     ...(wantStream ? { stream: true, stream_options: { include_usage: true } } : {}),
     ...(mappedEffort ? { reasoning_effort: mappedEffort } : {}),
   };
   const abortController = new AbortController();
+  const startedAt = Date.now();
+  const ttfbTimeoutMs = Number(route.ttfbTimeoutMs) > 0
+    ? Number(route.ttfbTimeoutMs)
+    : Math.min(Number(route.timeoutMs) || 90000, 90000);
+  const hardCapMs = Number(route.hardCapMs) > 0
+    ? Number(route.hardCapMs)
+    : Math.max(Number(route.timeoutMs) || 180000, 300000);
+  const buildFetchSignal = () => {
+    const signals = [abortController.signal, AbortSignal.timeout(ttfbTimeoutMs)];
+    if (externalSignal) signals.push(externalSignal);
+    return AbortSignal.any(signals);
+  };
   const rawSend = (payload) => fetch(route.baseUrl.replace(/\/+$/, '') + '/chat/completions', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${key}`, ...(route.extraHeaders || {}) },
     body: JSON.stringify(payload),
-    signal: AbortSignal.any([abortController.signal, AbortSignal.timeout(route.timeoutMs || 60000)]),
+    signal: buildFetchSignal(),
   });
   const TRANSIENT_NET_CODES = new Set(['ECONNRESET', 'ETIMEDOUT', 'UND_ERR_SOCKET']);
   const send = async (payload) => {
@@ -248,10 +286,13 @@ export async function callRest({
       res = await send(payload);
     }
   } catch (e) {
+    if (externalSignal?.aborted) {
+      return { ok: false, reasonType: 'cancelled', reason: 'cancelled by caller' };
+    }
     const timedOut = e?.name === 'TimeoutError' || e?.name === 'AbortError';
     return {
       ok: false, reasonType: timedOut ? 'timeout' : 'error',
-      reason: timedOut ? `timeout after ${route.timeoutMs || 60000}ms` : `network error: ${clean(e?.cause?.code || e?.message)}`,
+      reason: timedOut ? `TTFB timeout after ${ttfbTimeoutMs}ms` : `network error: ${clean(e?.cause?.code || e?.message)}`,
     };
   }
   const rateLimitHeaders = extractRateLimitHeaders(res.headers);
@@ -291,11 +332,20 @@ export async function callRest({
   let raw;
   let sseUsage = null;
   let wasStreaming = false;
+  let ttftMs = null;
   try {
-    const body2 = await readBody(res, stallTimeoutMs, onProgress, abortController);
+    const body2 = await readBody(res, stallTimeoutMs, onProgress, abortController, { startTime: startedAt, hardCapMs });
+    ttftMs = body2.ttftMs ?? null;
+    if (body2.hardTimedOut) {
+      return {
+        ok: false, reasonType: 'timeout', ttftMs,
+        reason: `stream hard cap reached after ${Math.round(hardCapMs / 1000)}s (${body2.raw.length} chars received)`,
+        partialText: clean(body2.sseText ?? readSseText(body2.raw) ?? ''),
+      };
+    }
     if (body2.stallMs) {
       return {
-        ok: false, reasonType: 'stall',
+        ok: false, reasonType: 'stall', ttftMs,
         reason: `stream stalled: no data for ${Math.round(body2.stallMs / 1000)}s (${body2.raw.length} chars received)`,
         partialText: clean(body2.sseText ?? readSseText(body2.raw) ?? ''),
       };
@@ -308,8 +358,11 @@ export async function callRest({
       raw = body2.raw;
     }
   } catch (e) {
+    if (externalSignal?.aborted) {
+      return { ok: false, reasonType: 'cancelled', ttftMs, reason: 'cancelled by caller' };
+    }
     const timedOut = e?.name === 'TimeoutError' || e?.name === 'AbortError';
-    return { ok: false, reasonType: timedOut ? 'timeout' : 'error', reason: clean(`body read failed: ${e?.message}`) };
+    return { ok: false, reasonType: timedOut ? 'timeout' : 'error', ttftMs, reason: clean(`body read failed: ${e?.message}`) };
   }
   let text;
   let usage = sseUsage;
@@ -336,9 +389,101 @@ export async function callRest({
   } : null;
   if (text.trim().startsWith(DECISION_MARKER)) {
     return {
-      ok: true, needsDecision: true, usage: normalizedUsage, rateLimitHeaders,
+      ok: true, needsDecision: true, usage: normalizedUsage, rateLimitHeaders, ttftMs,
       text: text.trim() + '\n(Trasa REST nie ma sesji: wywołaj ponownie delegate_smart_task z rozszerzonym task_description zawierającym Twoją decyzję.)',
     };
   }
-  return { ok: true, text: text.trim(), usage: normalizedUsage, rateLimitHeaders, contextStats: packed.stats };
+  return { ok: true, text: text.trim(), usage: normalizedUsage, rateLimitHeaders, ttftMs, contextStats: packed.stats };
+}
+
+// W3-4 (S5): Staggered Hedged Requests for idempotent read-only REST calls.
+// Launches routes[0]; if no TTFB arrives before hedgeAfterMs, launches routes[1] in parallel.
+// The first successful response wins and immediately aborts the slower request.
+export async function callRestHedged({
+  routes = [],
+  hedgeAfterMs = 4000,
+  externalSignal = null,
+  ...restOpts
+} = {}) {
+  const candidates = (Array.isArray(routes) ? routes : []).filter((r) => r && r.type === 'openai_chat');
+  if (!candidates.length) return { ok: false, reason: 'No REST routes for hedged call' };
+  if (candidates.length === 1 || !Number.isFinite(Number(hedgeAfterMs)) || Number(hedgeAfterMs) <= 0) {
+    const r = await callRest({ ...restOpts, route: candidates[0], externalSignal });
+    return { ...r, route: candidates[0] };
+  }
+  const primary = candidates[0];
+  const secondary = candidates[1];
+  const c1 = new AbortController();
+  const c2 = new AbortController();
+  let won = false;
+  let hedgeStarted = false;
+  let primarySawFirstByte = false;
+  let hedgeTimer = null;
+
+  const abortBoth = () => {
+    try { c1.abort(); } catch { /* ignore */ }
+    try { c2.abort(); } catch { /* ignore */ }
+  };
+  if (externalSignal) {
+    if (externalSignal.aborted) return { ok: false, reasonType: 'cancelled', reason: 'cancelled by caller', route: primary };
+    externalSignal.addEventListener('abort', abortBoth, { once: true });
+  }
+
+  return new Promise((resolve) => {
+    let firstErr = null;
+    let remaining = 1;
+    const finishWin = (res, route, hedged) => {
+      if (won) return;
+      won = true;
+      if (hedgeTimer) { clearTimeout(hedgeTimer); hedgeTimer = null; }
+      if (externalSignal) externalSignal.removeEventListener('abort', abortBoth);
+      if (route === primary) { try { c2.abort(); } catch { /* ignore */ } }
+      else { try { c1.abort(); } catch { /* ignore */ } }
+      resolve({ ...res, route, hedged });
+    };
+    const finishLoss = (res, route) => {
+      if (won) return;
+      if (!firstErr) firstErr = { ...res, route };
+      remaining--;
+      if (remaining <= 0 && hedgeStarted) {
+        if (hedgeTimer) { clearTimeout(hedgeTimer); hedgeTimer = null; }
+        if (externalSignal) externalSignal.removeEventListener('abort', abortBoth);
+        resolve(firstErr);
+      } else if (remaining <= 0 && !hedgeStarted) {
+        startSecondary();
+      }
+    };
+    const startSecondary = () => {
+      if (won || hedgeStarted) return;
+      hedgeStarted = true;
+      remaining++;
+      callRest({
+        ...restOpts,
+        route: secondary,
+        externalSignal: c2.signal,
+      }).then((res) => {
+        if (res.ok) finishWin(res, secondary, true);
+        else finishLoss(res, secondary);
+      }).catch((e) => finishLoss({ ok: false, reason: e?.message || 'hedge error' }, secondary));
+    };
+
+    hedgeTimer = setTimeout(() => {
+      if (!won && !primarySawFirstByte) startSecondary();
+    }, Number(hedgeAfterMs));
+    hedgeTimer.unref?.();
+
+    const origProgress = restOpts.onProgress;
+    callRest({
+      ...restOpts,
+      route: primary,
+      externalSignal: c1.signal,
+      onProgress: (ev) => {
+        if (ev?.type === 'text' && ev.chars > 0) primarySawFirstByte = true;
+        if (typeof origProgress === 'function') origProgress(ev);
+      },
+    }).then((res) => {
+      if (res.ok) finishWin(res, primary, hedgeStarted);
+      else finishLoss(res, primary);
+    }).catch((e) => finishLoss({ ok: false, reason: e?.message || 'primary error' }, primary));
+  });
 }

@@ -18,9 +18,23 @@ const child = spawn(bin, process.argv.slice(2), {
   env: process.env,
 });
 
+let exiting = false;
 const forward = (sig) => {
+  if (exiting) return;
+  exiting = true;
+  if (child.exitCode !== null || child.signalCode !== null) return;
+  if (process.platform === 'win32' && child.pid) {
+    try {
+      const tk = spawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], {
+        windowsHide: true, stdio: 'ignore', detached: true,
+      });
+      tk.unref?.();
+    } catch { /* ignore */ }
+  }
   try { child.kill(sig); } catch { /* ignore */ }
 };
+process.stdin.on('end', () => forward('SIGTERM'));
+process.stdin.on('close', () => forward('SIGTERM'));
 process.on('SIGINT', () => forward('SIGINT'));
 process.on('SIGTERM', () => forward('SIGTERM'));
 

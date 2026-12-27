@@ -12,7 +12,11 @@ const result = await build({
 });
 const js = result.outputFiles[0].text.replace(/<\/script/gi, '<\\/script');
 const css = fs.readFileSync(path.join(here, 'src', 'style.css'), 'utf8');
-const iconB64 = fs.readFileSync(path.resolve(here, '..', '..', 'assets', 'agyro-icon.svg')).toString('base64');
+const iconPath = [
+  path.resolve(here, '..', 'assets', 'agyro-icon.svg'),
+  path.resolve(here, '..', '..', 'assets', 'agyro-icon.svg'),
+].find((p) => fs.existsSync(p));
+const iconB64 = iconPath ? fs.readFileSync(iconPath).toString('base64') : '';
 const html = `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <link rel="icon" type="image/svg+xml" href="data:image/svg+xml;base64,${iconB64}">

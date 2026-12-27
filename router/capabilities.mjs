@@ -6,6 +6,7 @@ import { computePlanGuardrailsStatus, detectOptionalServices, getPlanLimits } fr
 import { computeExhaustedProviders } from './usage-tracker.mjs';
 
 const JULES_NOTE = 'Google Jules shuts down December 31, 2026 (unified into Antigravity).';
+const JULES_SUNSET_MS = Date.parse('2026-12-31T23:59:59Z');
 const COLAB_GUIDANCE = 'Use official colab-mcp open_colab_browser_connection for interactive GPU notebooks.';
 
 function num(v, fallback = 0) {
@@ -112,7 +113,7 @@ export function buildCapabilitiesReport(cfg, {
         : 'Install official gcloud and/or firebase CLI to enable cloud deploys.',
     },
     jules: {
-      status: 'deprecated',
+      status: num(now, Date.now()) > JULES_SUNSET_MS ? 'removed' : 'deprecated',
       available: false,
       note: JULES_NOTE,
     },

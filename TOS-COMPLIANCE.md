@@ -26,6 +26,13 @@ Every Google AI Pro capability in `agyro` is optional, degrades cleanly to stand
 - **Google Colab Pro:** Zero headless scraping, session hijacking, or unofficial browser automation. Interactive GPU notebooks are strictly guided to official `colab-mcp` (`open_colab_browser_connection`) paired with local manual CCU ledger tracking (`180/mo` CCU cap).
 - **Google Jules:** Intentionally excluded — Jules shuts down permanently on December 31, 2026 (unified into Antigravity).
 
+## v3.0 Telemetry, Isolation & Resilience Boundaries
+
+- **Optional OpenTelemetry GenAI Exporter (`router/otel-exporter.mjs`):** Strictly opt-in via `AGYRO_OTLP_ENDPOINT` (disabled by default, 3 s timeout, fail-open). Emits standard GenAI token/latency/status attributes only — **never** prompt bodies, diffs, or API keys.
+- **Local Worktree & Snapshot Isolation (`router/worktree-manager.mjs`):** Runs purely local `git worktree` / `refs/` operations with zero network egress and zero Antigravity state access.
+- **SiliconFlow Balance Probe (`router/usage-tracker.mjs`):** When deprecated `GET /v1/user/info` returns HTTP 410, performs a cached (30 min) `max_tokens: 1` probe to `api.siliconflow.com/v1/chat/completions` using `SILICONFLOW_API_KEY` only (no Google credentials).
+- **Graceful Process Tree Cleanup (`router/acp-client.mjs` + shims):** Sends `session/cancel` + `stdin.end()` before force-killing only the spawned child PID tree (`taskkill /PID /T /F` on Windows).
+
 ## Self-Verification Checklist
 
 Run these commands from the repository root. Every check is local.

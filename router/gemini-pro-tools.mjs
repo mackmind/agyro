@@ -6,7 +6,9 @@
 //   - Colab Pro CCU accounting only (never launches/scrapes Colab)
 // Zero OAuth extraction, zero ANTIGRAVITY_* / GOOGLE_APPLICATION_CREDENTIALS
 // leakage, graceful degradation when optional keys/CLIs are absent.
-import { spawn as nodeSpawn } from 'node:child_process';
+import { spawn as nodeSpawn, spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
 import { buildSanitizedEnv } from './config-loader.mjs';
 import { recordUsageEvent, estimateTokens } from './usage-tracker.mjs';
 import { checkGuardrailAllow, getPlanLimits } from './plan-guardrails.mjs';
@@ -146,6 +148,7 @@ export async function submitGeminiBatch({
       method: 'POST',
       headers: { 'x-goog-api-key': apiKey, 'Content-Type': 'application/json' },
       body: JSON.stringify({ requests: reqList }),
+      signal: AbortSignal.timeout(120000),
     });
     text = await res.text();
   } catch (e) {
@@ -208,6 +211,7 @@ export async function getGeminiBatchStatus({ name, fetchImpl = fetch, baseUrl = 
     const res = await fetchImpl(`${trimBase(baseUrl)}/v1beta/${pathName}`, {
       method: 'GET',
       headers: { 'x-goog-api-key': apiKey },
+      signal: AbortSignal.timeout(60000),
     });
     const { text, data } = await readResponseBody(res);
     if (!res.ok) {
@@ -262,6 +266,7 @@ export async function createGeminiCache({
       method: 'POST',
       headers: { 'x-goog-api-key': apiKey, 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
+      signal: AbortSignal.timeout(60000),
     });
     text = await res.text();
   } catch (e) {
@@ -314,6 +319,7 @@ export async function generateWithGeminiCache({
       method: 'POST',
       headers: { 'x-goog-api-key': apiKey, 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
+      signal: AbortSignal.timeout(120000),
     });
     text = await res.text();
   } catch (e) {
@@ -375,6 +381,7 @@ export async function deleteGeminiCache({ name, fetchImpl = fetch, baseUrl = DEF
     const res = await fetchImpl(`${trimBase(baseUrl)}/v1beta/${pathName}`, {
       method: 'DELETE',
       headers: { 'x-goog-api-key': apiKey },
+      signal: AbortSignal.timeout(60000),
     });
     const { text, data } = await readResponseBody(res);
     if (!res.ok) {
@@ -426,6 +433,33 @@ function parseCliJson(raw) {
   return { text: String(parsed), stats: null };
 }
 
+function resolveGeminiScriptOnWindows(bin) {
+  if (process.platform !== 'win32') return null;
+  let cmdPath = bin;
+  if (!/\.(?:cmd|bat|exe)$/i.test(bin) && !/[\\/]/.test(bin)) {
+    try {
+      const probe = spawnSync('where.exe', [bin], { windowsHide: true, encoding: 'utf8', timeout: 3000 });
+      if (probe.status === 0 && probe.stdout) {
+        const lines = probe.stdout.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+        cmdPath = lines.find((l) => /\.cmd$/i.test(l)) || lines.find((l) => /\.exe$/i.test(l)) || lines[0] || bin;
+      }
+    } catch { /* ignore */ }
+  }
+  if (!/\.(?:cmd|bat)$/i.test(cmdPath) || !fs.existsSync(cmdPath)) {
+    return /\.exe$/i.test(cmdPath) && fs.existsSync(cmdPath) ? { cmd: cmdPath, prefixArgs: [] } : null;
+  }
+  try {
+    const txt = fs.readFileSync(cmdPath, 'utf8');
+    const dir = path.dirname(cmdPath);
+    const m = txt.match(/"%dp0%\\([^"]+\.(?:m?js|cjs))"/i) || txt.match(/"%~dp0\\([^"]+\.(?:m?js|cjs))"/i);
+    if (m) {
+      const target = path.resolve(dir, m[1]);
+      if (fs.existsSync(target)) return { cmd: process.execPath, prefixArgs: [target] };
+    }
+  } catch { /* ignore */ }
+  return null;
+}
+
 export function runGeminiCliReadonly({
   cfg,
   prompt,
@@ -447,22 +481,39 @@ export function runGeminiCliReadonly({
 
   const limits = getPlanLimits(cfg);
   const bin = limits.geminiCli?.bin || 'gemini';
-  const args = ['-p', String(prompt ?? ''), '--output-format', 'json'];
+  const promptStr = String(prompt ?? '');
+  const useStdin = !spawnImpl && (promptStr.length > 4000 || /[\r\n]/.test(promptStr));
+  const args = useStdin
+    ? ['-p', '', '--output-format', 'json']
+    : ['-p', promptStr, '--output-format', 'json'];
   const spawnFn = spawnImpl || nodeSpawn;
   const startedAt = Date.now();
 
   return new Promise((resolve) => {
     let child;
     try {
-      const useWinCmd = process.platform === 'win32' && !spawnImpl && /\.(?:cmd|bat)$/i.test(bin) || (process.platform === 'win32' && !spawnImpl && !/[\\/]/.test(bin) && !/\.exe$/i.test(bin));
-      const spawnCmd = useWinCmd ? (process.env.COMSPEC || 'cmd.exe') : bin;
-      const spawnArgs = useWinCmd ? ['/d', '/s', '/c', bin, ...args] : args;
+      const direct = !spawnImpl ? resolveGeminiScriptOnWindows(bin) : null;
+      let spawnCmd = bin;
+      let spawnArgs = args;
+      if (direct) {
+        spawnCmd = direct.cmd;
+        spawnArgs = [...direct.prefixArgs, ...args];
+      } else {
+        const useWinCmd = process.platform === 'win32' && !spawnImpl && (/\.(?:cmd|bat)$/i.test(bin) || (!/[\\/]/.test(bin) && !/\.exe$/i.test(bin)));
+        if (useWinCmd) {
+          spawnCmd = process.env.COMSPEC || 'cmd.exe';
+          spawnArgs = ['/d', '/s', '/c', bin, ...args];
+        }
+      }
       child = spawnFn(spawnCmd, spawnArgs, {
         cwd: cwd || process.cwd(),
         env,
         windowsHide: true,
-        stdio: ['ignore', 'pipe', 'pipe'],
+        stdio: [useStdin ? 'pipe' : 'ignore', 'pipe', 'pipe'],
       });
+      if (useStdin && child?.stdin?.end) {
+        try { child.stdin.end(promptStr, 'utf8'); } catch { /* ignore */ }
+      }
     } catch (e) {
       const code = e?.code || '';
       if (code === 'ENOENT') {

@@ -4,9 +4,10 @@
 // - Fast 1-shot REST preferred (100% read-only), with read-only ACP fallback.
 // - Optional piggyback verification of MEMORY_CANDIDATES (zero extra AGY turns!).
 import { selectRoutes, routeFamily, redactSecrets, resolveAcpEngine } from './config-loader.mjs';
-import { callRest } from './rest-client.mjs';
+import { callRest, callRestHedged } from './rest-client.mjs';
 import { runAcp, cancelPausedSession } from './acp-client.mjs';
 import { getDiffText, runSecretGate } from './quality-gate.mjs';
+import { makeCacheKey, sharedResponseCache } from './response-cache.mjs';
 
 const BUGBOT_SYSTEM_RULES = [
   'You are a strict, low-noise senior code reviewer (Bugbot Layer 2).',
@@ -98,7 +99,12 @@ export async function runDiffReview({
   memoryCandidates = [],
   secretValues = [],
   cooldowns = null,
+  healthStats = null,
+  enginesAvailable = null,
+  exhaustedProviders = null,
+  checkKeys = true,
   onUsage = null,
+  useCache = true,
 } = {}) {
   const started = Date.now();
   const diffObj = diffText !== null
@@ -139,27 +145,34 @@ export async function runDiffReview({
   const sanitizedDiff = redactSecrets(diffObj.diff, secretValues);
   const effectiveExclude = excludeFamily || (authorRoute ? routeFamily(authorRoute) : null);
 
+  const cacheKey = (useCache && !preferredModel && (!memoryCandidates || !memoryCandidates.length))
+    ? makeCacheKey('diff_review', [sanitizedDiff, intent, effectiveExclude || ''])
+    : null;
+  if (cacheKey) {
+    const hit = sharedResponseCache.get(cacheKey);
+    if (hit) return { ...hit, cached: true, durationMs: Date.now() - started };
+  }
+
   // When preferredModel is explicitly requested, honor it across BOTH REST and ACP first.
   // Otherwise, prefer healthy REST routes ahead of healthy ACP routes (never placing hardBlocked REST before healthy ACP).
+  const selectOpts = {
+    tier: 'reviewer',
+    confidentialOnly,
+    excludeFamily: effectiveExclude,
+    cooldowns,
+    healthStats,
+    enginesAvailable,
+    exhaustedProviders,
+    checkKeys,
+  };
   let routes;
   if (preferredModel) {
-    routes = selectRoutes(cfg, {
-      tier: 'reviewer',
-      preferredModel,
-      confidentialOnly,
-      excludeFamily: effectiveExclude,
-      cooldowns,
-    });
+    routes = selectRoutes(cfg, { ...selectOpts, preferredModel });
   } else {
-    const all = selectRoutes(cfg, {
-      tier: 'reviewer',
-      confidentialOnly,
-      excludeFamily: effectiveExclude,
-      cooldowns,
-    });
+    const all = selectRoutes(cfg, selectOpts);
     const isHard = (r) => {
       const cd = cooldowns?.[r.id];
-      return Boolean(cd && (cd.kind === 'auth_expired' || cd.kind === 'quota'));
+      return Boolean(cd && (cd.kind === 'auth_expired' || cd.kind === 'quota' || cd.kind === 'model_unavailable'));
     };
     const healthyRest = all.filter((r) => r.type === 'openai_chat' && !isHard(r));
     const healthyAcp = all.filter((r) => r.type === 'acp' && !isHard(r));
@@ -172,6 +185,57 @@ export async function runDiffReview({
 
   const prompt = buildReviewPrompt({ diff: sanitizedDiff, intent, memoryCandidates });
   const errors = [];
+
+  // Hedged fast-path when >= 2 healthy REST routes exist and no preferredModel was forced
+  const restRoutes = routes.filter((r) => r.type === 'openai_chat');
+  if (!preferredModel && restRoutes.length >= 2) {
+    const t0 = Date.now();
+    const h = await callRestHedged({
+      routes: restRoutes.slice(0, 2).map((rt) => ({ ...rt, timeoutMs: Math.min(rt.timeoutMs || 60000, 60000) })),
+      task: prompt,
+      cwd,
+      filePaths: [],
+      reasoningEffort: 'high',
+      maxFileChars: 100000,
+      hedgeDelayMs: 10000,
+    });
+    const dur = Date.now() - t0;
+    if (h?.ok && h.route) {
+      onUsage?.({
+        kind: 'review',
+        routeId: h.route.id,
+        engine: 'rest',
+        model: h.route.model,
+        tier: 'reviewer',
+        status: 'ok',
+        durationMs: dur,
+        ttftMs: h.ttftMs || null,
+        inputTokens: h.usage?.prompt_tokens || 0,
+        outputTokens: h.usage?.completion_tokens || 0,
+        reasoningTokens: h.usage?.reasoning_tokens || 0,
+        tokensEstimated: !h.usage,
+        savedAgyTurn: true,
+        rateLimitHeaders: h.rateLimitHeaders || null,
+      });
+      const parsed = parseReviewResponse(h.text, memoryCandidates);
+      const fam = routeFamily(h.route);
+      const result = {
+        ok: true,
+        routeId: h.route.id,
+        model: h.route.model,
+        family: fam,
+        excludedFamily: effectiveExclude,
+        sameFamilyFallback: Boolean(effectiveExclude && fam === effectiveExclude),
+        hedged: Boolean(h.hedged),
+        truncated: diffObj.truncated,
+        durationMs: dur,
+        ...parsed,
+      };
+      if (cacheKey) sharedResponseCache.set(cacheKey, result);
+      return result;
+    }
+    if (h?.reason) errors.push(`hedged-rest: ${h.reason}`);
+  }
 
   for (const route of routes.slice(0, 4)) {
     const t0 = Date.now();

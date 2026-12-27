@@ -2,11 +2,14 @@
 // Zero external deps, zero AGY token overhead:
 //   - Pre-task local recall via mnemon.exe (fail-open, 0 LLM tokens).
 //   - 3-stage gated capture: deterministic secret + dedup filter -> owner verification -> importance:2 write.
-import { spawnSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { promisify } from 'node:util';
 import { redactSecrets } from './redact.mjs';
+
+const execFileAsync = promisify(execFile);
 
 const DEFAULT_TIMEOUT_MS = 2500;
 const STOPWORDS = new Set([
@@ -32,19 +35,21 @@ export function resolveMnemonBin(explicitBin = null) {
   return null;
 }
 
-function runMnemon(args, { mnemonBin = null, timeoutMs = DEFAULT_TIMEOUT_MS } = {}) {
+async function runMnemon(args, { mnemonBin = null, timeoutMs = DEFAULT_TIMEOUT_MS } = {}) {
   const bin = resolveMnemonBin(mnemonBin);
   if (!bin) return { ok: false, error: 'mnemon.exe not found' };
-  const r = spawnSync(bin, args, {
-    windowsHide: true,
-    shell: false,
-    encoding: 'utf8',
-    timeout: timeoutMs,
-    maxBuffer: 2 * 1024 * 1024,
-  });
-  if (r.error) return { ok: false, error: r.error.message };
-  if (r.status !== 0) return { ok: false, error: (r.stderr || r.stdout || `exit ${r.status}`).trim() };
-  return { ok: true, stdout: (r.stdout || '').trim() };
+  try {
+    const { stdout } = await execFileAsync(bin, args, {
+      windowsHide: true,
+      encoding: 'utf8',
+      timeout: timeoutMs,
+      maxBuffer: 2 * 1024 * 1024,
+    });
+    return { ok: true, stdout: String(stdout || '').trim() };
+  } catch (err) {
+    const msg = String(err?.stderr || err?.stdout || err?.message || 'mnemon failed').trim();
+    return { ok: false, error: msg };
+  }
 }
 
 export function buildRecallQuery(cwd, taskDescription) {
@@ -87,7 +92,7 @@ function parseRecallOutput(stdout) {
   }
 }
 
-export function recallSharedMemory({
+export async function recallSharedMemory({
   cwd = process.cwd(),
   taskDescription = '',
   limit = 5,
@@ -96,7 +101,7 @@ export function recallSharedMemory({
 } = {}) {
   const query = buildRecallQuery(cwd, taskDescription);
   if (!query) return { ok: false, query: '', count: 0, block: '', items: [] };
-  const res = runMnemon(['recall', query, '--limit', String(limit), '--readonly'], { mnemonBin });
+  const res = await runMnemon(['recall', query, '--limit', String(limit), '--readonly'], { mnemonBin });
   if (!res.ok) return { ok: false, query, count: 0, block: '', items: [], error: res.error };
 
   const items = parseRecallOutput(res.stdout);
@@ -189,14 +194,14 @@ function jaccard(a, b) {
   return union ? inter / union : 0;
 }
 
-export function dedupCandidates(candidates, { mnemonBin = null, threshold = 0.65 } = {}) {
+export async function dedupCandidates(candidates, { mnemonBin = null, threshold = 0.65 } = {}) {
   const accepted = [];
   const dropped = [];
   if (!Array.isArray(candidates) || !candidates.length) return { accepted, dropped };
 
-  for (const cand of candidates) {
+  const checks = await Promise.all(candidates.map(async (cand) => {
     const q = buildRecallQuery('', cand);
-    const res = q ? runMnemon(['recall', q, '--limit', '3', '--readonly'], { mnemonBin }) : { ok: false };
+    const res = q ? await runMnemon(['recall', q, '--limit', '3', '--readonly'], { mnemonBin }) : { ok: false };
     const existing = res.ok ? parseRecallOutput(res.stdout) : [];
     const candTokens = tokenSet(cand);
     let dupOf = null;
@@ -206,13 +211,16 @@ export function dedupCandidates(candidates, { mnemonBin = null, threshold = 0.65
         break;
       }
     }
+    return { cand, dupOf };
+  }));
+  for (const { cand, dupOf } of checks) {
     if (dupOf) dropped.push({ text: cand, reason: `duplicate (${dupOf})` });
     else accepted.push(cand);
   }
   return { accepted, dropped };
 }
 
-export function rememberApprovedCandidates(candidates, {
+export async function rememberApprovedCandidates(candidates, {
   cwd = process.cwd(),
   secretValues = [],
   mnemonBin = null,
@@ -236,7 +244,7 @@ export function rememberApprovedCandidates(candidates, {
       saved.push(content);
       continue;
     }
-    const res = runMnemon(['remember', content, '--cat', 'insight', '--imp', '2', '--source', 'agent', '--tags', cleanTag], {
+    const res = await runMnemon(['remember', content, '--cat', 'insight', '--imp', '2', '--source', 'agent', '--tags', cleanTag], {
       mnemonBin,
       timeoutMs: 45000,
     });

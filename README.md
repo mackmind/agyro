@@ -17,6 +17,15 @@
 - **Deterministic `harness-guardrails`:** A `PreToolUse` safety hook enforcing read-only path protection via `SAFETY_READONLY_DIRS`, secret-file guards, destructive-command checks, and ToS boundaries. Zero `auto_approve` bypasses and zero `mcp(*)` bypass rules.
 - **Zero-token Git shadow-ref snapshots:** `tools/git-snapshots/` checkpoints the working tree under `refs/agy-checkpoints/*` without spending LLM tokens.
 - **Secret-free `env-http-bridge`:** Local stdio <-> Streamable HTTP MCP bridge that injects auth headers and query params at runtime from environment variables only. No raw credentials ever live in config files.
+- **v3.0 Reliability & SOTA Upgrades:**
+  - **3-state Circuit Breaker & shared provider pools (`circuit-breaker.mjs`):** `CLOSED`/`OPEN`/`HALF_OPEN` per route and shared free pool (`pool:opencode-free`, `pool:openrouter-free`), with legacy `cooldowns.json` auto-migration.
+  - **Adaptive EWMA routing (`routing.strategy = "adaptive"`):** ranks routes with `>= 5` samples by recency-weighted OK rate, latency, and W1 pass rate while preserving static order below threshold.
+  - **Deterministic zero-LLM task classifier (`task-classifier.mjs`):** picks optimal tier when `tier === "auto"` in `< 1 ms`.
+  - **Isolated git worktrees (`worktree-manager.mjs`):** opt-in `isolation: "worktree"` and `rollback_on_fail: true` for ACP edits.
+  - **Snapshot-scoped Bugbot W1+W2:** diffs and lints only the task's delta against the pre-edit snapshot ref.
+  - **MCP async tasks, progress & cancellation:** `async: true`, `get_task_status`, `cancel_task`, `notifications/progress`, and real `notifications/cancelled` abort propagation.
+  - **Optional OTel GenAI tracing (`otel-exporter.mjs`):** strictly opt-in via `AGYRO_OTLP_ENDPOINT` (default off, zero secrets/prompt bodies).
+  - **SiliconFlow `410 -> 402` smart probe:** detects insufficient credits via a minimal chat probe when deprecated `/v1/user/info` returns HTTP 410.
 
 ## Architecture
 

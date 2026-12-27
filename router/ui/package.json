@@ -9,6 +9,6 @@
     "zod": "^4.6.6"
   },
   "devDependencies": {
-    "esbuild": "latest"
+    "esbuild": "^0.28.2"
   }
 }

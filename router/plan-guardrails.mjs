@@ -7,6 +7,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { readLedgerEntries } from './usage-tracker.mjs';
 import { DEFAULT_MCP_CANONICAL_PATH } from './mcp-profiles.mjs';
+import { resolveMnemonBin } from './memory-bridge.mjs';
 
 export const DEFAULT_PLAN_LIMITS = {
   googleCredits: { monthlyLimitUsd: 10, warnAtPct: 80, softBlockAtPct: 100, plnRate: 4 },
@@ -421,7 +422,7 @@ export function detectOptionalServices(cfg, { force = false } = {}) {
   try { result.gcloud = findBinaryOnPath('gcloud'); } catch { result.gcloud = false; }
   try { result.firebase = findBinaryOnPath('firebase'); } catch { result.firebase = false; }
   try { result.gitleaks = findBinaryOnPath('gitleaks'); } catch { result.gitleaks = false; }
-  try { result.mnemon = findBinaryOnPath('mnemon'); } catch { result.mnemon = false; }
+  try { result.mnemon = Boolean(resolveMnemonBin()) || findBinaryOnPath('mnemon'); } catch { result.mnemon = false; }
   try { result.colabMcp = colabMcpInCanonical() || findBinaryOnPath('colab-mcp'); } catch { result.colabMcp = false; }
   detectCache = { at: now, value: result };
   return { ...result };

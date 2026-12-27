@@ -236,18 +236,20 @@ export function getDiffText(cwd, { baseRef = null, contextLines = 8, maxChars = 
     r = runCmd('git', ['diff', `-U${contextLines}`], { cwd, timeoutMs: 8000 });
   }
   let diff = r.stdout || '';
-  const untracked = runCmd('git', ['ls-files', '--others', '--exclude-standard'], { cwd, timeoutMs: 5000 });
-  if (untracked.status === 0 && untracked.stdout) {
-    for (const rel of untracked.stdout.split(/\r?\n/).map((s) => s.trim()).filter(Boolean).slice(0, 12)) {
-      const abs = path.join(cwd, rel);
-      try {
-        const st = fs.statSync(abs);
-        if (st.size > 40000) continue;
-        const body = fs.readFileSync(abs, 'utf8');
-        if (body.includes('\u0000')) continue;
-        const lines = body.split(/\r?\n/).map((l) => '+' + l).join('\n');
-        diff += `\n--- /dev/null\n+++ b/${rel}\n@@ -0,0 +1,${body.split(/\r?\n/).length} @@\n${lines}\n`;
-      } catch { /* ignore */ }
+  if (!baseRef) {
+    const untracked = runCmd('git', ['ls-files', '--others', '--exclude-standard'], { cwd, timeoutMs: 5000 });
+    if (untracked.status === 0 && untracked.stdout) {
+      for (const rel of untracked.stdout.split(/\r?\n/).map((s) => s.trim()).filter(Boolean).slice(0, 12)) {
+        const abs = path.join(cwd, rel);
+        try {
+          const st = fs.statSync(abs);
+          if (st.size > 40000) continue;
+          const body = fs.readFileSync(abs, 'utf8');
+          if (body.includes('\u0000')) continue;
+          const lines = body.split(/\r?\n/).map((l) => '+' + l).join('\n');
+          diff += `\n--- /dev/null\n+++ b/${rel}\n@@ -0,0 +1,${body.split(/\r?\n/).length} @@\n${lines}\n`;
+        } catch { /* ignore */ }
+      }
     }
   }
   const truncated = diff.length > maxChars;

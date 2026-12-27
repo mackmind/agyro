@@ -4,6 +4,7 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { getPlanLimits } from './plan-guardrails.mjs';
+import { poolIdForRoute, CB_STATES } from './circuit-breaker.mjs';
 
 export function normalizeKey(str) {
   return String(str ?? '').toLowerCase().replace(/[\s\-._\/\\:]+/g, '');
@@ -251,6 +252,10 @@ export function selectRoutes(cfg, {
   checkKeys = false,
   enginesAvailable = null,
   exhaustedProviders = null,
+  routingStrategy = null,
+  adaptiveScores = null,
+  allowEdits = false,
+  circuitBreakerSnapshot = null,
 } = {}) {
   const byId = new Map(cfg.cascade.map((r) => [r.id, r]));
   let effectiveTier = tier;
@@ -339,12 +344,53 @@ export function selectRoutes(cfg, {
     routes = healthy.length || softCooled.length ? [...healthy, ...softCooled] : hardBlocked;
   }
 
+  if (circuitBreakerSnapshot && typeof circuitBreakerSnapshot === 'object' && !strict) {
+    const pools = circuitBreakerSnapshot.pools || {};
+    const cbRoutes = circuitBreakerSnapshot.routes || {};
+    const open = [];
+    const usable = [];
+    for (const r of routes) {
+      const pid = poolIdForRoute(r).replace(/^pool:/, '');
+      const pState = pools[pid];
+      const rState = cbRoutes[r.id];
+      if ((pState && pState.state === CB_STATES.OPEN) || (rState && rState.state === CB_STATES.OPEN)) {
+        open.push(r);
+      } else {
+        usable.push(r);
+      }
+    }
+    if (usable.length) routes = usable;
+    else routes = open;
+  }
+
   if (healthStats && typeof healthStats === 'object' && !preferredModel) {
     const degradedRank = (r) => {
       const st = healthStats[r.id];
       return (st?.degraded || (Number(st?.consecutiveFailures) || 0) >= 3) ? 1 : 0;
     };
     routes = [...routes].sort((a, b) => degradedRank(a) - degradedRank(b));
+  }
+
+  const effectiveStrategy = routingStrategy || cfg?.routing?.strategy || 'adaptive';
+  if (effectiveStrategy === 'adaptive' && !preferredModel && adaptiveScores && typeof adaptiveScores === 'object') {
+    const indexMap = new Map(routes.map((r, i) => [r.id, i]));
+    const minSamples = Number(cfg?.routing?.minSamples) || 5;
+    routes = [...routes].sort((a, b) => {
+      const sa = adaptiveScores[a.id];
+      const sb = adaptiveScores[b.id];
+      const ea = sa && sa.eligible && sa.samples >= minSamples;
+      const eb = sb && sb.eligible && sb.samples >= minSamples;
+      if (ea && eb) {
+        if (Math.abs(sb.score - sa.score) > 0.001) return sb.score - sa.score;
+      }
+      return (indexMap.get(a.id) ?? 0) - (indexMap.get(b.id) ?? 0);
+    });
+  }
+
+  if (allowEdits && mode === 'auto' && !preferredModel) {
+    const acp = routes.filter((r) => r.type === 'acp');
+    const rest = routes.filter((r) => r.type !== 'acp');
+    if (acp.length && rest.length) routes = [...acp, ...rest];
   }
 
   return routes;

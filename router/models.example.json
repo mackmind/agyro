@@ -144,6 +144,11 @@
     "maxFileChars": 400000,
     "defaultFileContextMode": "auto"
   },
+  "routing": {
+    "strategy": "adaptive",
+    "minSamples": 5,
+    "gamma": 0.85
+  },
   "cascade": [
     {
       "id": "vibe-deepseek-v4.1-flash",

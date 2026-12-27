@@ -3,7 +3,7 @@ import { z } from 'zod';
 import { getStoredLang, setStoredLang, resolveLang, createT } from './i18n.js';
 import { agyroIconSvg } from './icon.js';
 
-const app = new App({ name: 'agyro', version: '2.3.0' }, {});
+const app = new App({ name: 'agyro', version: '3.0.0' }, {});
 const root = document.getElementById('root');
 
 const DEFAULT_TIERS = ['neon', 'helium', 'advanced', 'reviewer', 'coder', 'routine', 'multimodal'];
@@ -124,11 +124,15 @@ function card(r, idx, total, tierName = null) {
   const rank = tierName ? idx + 1 : r.rank;
   const testRes = S.tests[r.id];
   const cd = S.state?.cooldowns?.[r.id];
+  const cbRoute = S.state?.circuitBreakers?.routes?.[r.id];
+  const ewma = S.state?.adaptiveScores?.[r.id];
   const key = r.type === 'openai_chat'
     ? `<span class="pill ${r.keySet ? 'ok' : 'bad'}">${esc(r.apiKeyEnv)} ${r.keySet ? '✓' : esc(T('missing'))}</span>`
     : `<span class="pill info">${esc(r.engine || 'commandcode')} ACP</span>`;
   const local = r.localHealthCheck ? `<span class="pill ${r.localOnline ? 'ok' : 'bad'}">${esc(T('local_prefix'))} ${r.localOnline ? 'online' : 'offline'}</span>` : '';
   const cdPill = cd ? `<span class="pill ${cd.kind === 'auth_expired' || cd.kind === 'model_unavailable' ? 'bad' : 'warn'}" title="${esc(cd.reason)}">${esc(cd.kind)}${cd.remainingSec != null ? ` ${cd.remainingSec}s` : ''}</span>` : '';
+  const cbPill = cbRoute && cbRoute.state !== 'CLOSED' ? `<span class="pill ${cbRoute.state === 'OPEN' ? 'bad' : 'warn'}" title="Circuit Breaker: ${esc(cbRoute.reason || cbRoute.kind || '')}">CB:${esc(cbRoute.state)}</span>` : '';
+  const ewmaPill = ewma?.eligible ? `<span class="pill info" title="EWMA OK=${Math.round((ewma.ewmaOk || 0) * 100)}% · avg=${Math.round((ewma.ewmaLatencyMs || 0) / 1000)}s · n=${ewma.samples}">EWMA ${Number(ewma.score || 0).toFixed(2)}</span>` : '';
   const stealthPill = (r.tags || []).includes('stealth') ? `<span class="pill warn" title="${esc(T('stealth_tip'))}">stealth</span>` : '';
   const test = testRes ? `<span class="pill ${testRes.ok ? 'ok' : 'bad'}" title="${esc(testRes.detail)}">${testRes.ok ? '✓' : '✗'} ${testRes.latencyMs} ms</span>` : '';
   const pinned = S.pinned === r.id ? `<span class="pill info">${esc(T('pinned'))}</span>` : '';
@@ -163,7 +167,7 @@ function card(r, idx, total, tierName = null) {
       <button class="sw ${r.enabled ? 'on' : ''}" role="switch" aria-checked="${r.enabled}" data-act="toggle" data-id="${esc(r.id)}" data-en="${r.enabled ? '0' : '1'}" ${d} title="${esc(T('toggle'))}"></button>
       <span class="rank">#${rank}</span>
       <span class="title">${esc(r.label)}</span>
-      ${rank === 1 ? `<span class="pill info">${esc(T('default_badge'))}</span>` : ''}${key}${local}${cdPill}${stealthPill}${test}${pinned}
+      ${rank === 1 ? `<span class="pill info">${esc(T('default_badge'))}</span>` : ''}${key}${local}${cdPill}${cbPill}${ewmaPill}${stealthPill}${test}${pinned}
     </div>
     <div class="model">${esc(r.id)} · ${esc(r.model)}${r.tags.length ? ' · ' + esc(r.tags.join(', ')) : ''}</div>
     <div class="acts">
@@ -214,14 +218,14 @@ function usageView() {
   const kpis = `<div class="kpis">
     <div class="kpi"><div class="k-lbl">${esc(T('kpi_calls'))}</div><div class="k-val">${totals.calls} (${okPct} ${esc(T('ok_word'))})</div></div>
     <div class="kpi"><div class="k-lbl">${esc(T('kpi_tokens'))}</div><div class="k-val">${totals.inputTokens.toLocaleString()} / ${totals.outputTokens.toLocaleString()}</div></div>
-    <div class="kpi"><div class="k-lbl">${esc(T('kpi_limits'))}</div><div class="k-val">${totals.rateLimits} / ${totals.quotas} / ${totals.authExpired}</div></div>
+    <div class="kpi"><div class="k-lbl">${esc(T('kpi_limits'))}</div><div class="k-val">${totals.rateLimits} / ${totals.quotas} / ${totals.authExpired} / ${totals.modelUnavailable || 0}</div></div>
     <div class="kpi"><div class="k-lbl">${esc(T('kpi_saved'))}</div><div class="k-val">${totals.savedAgyTurns}</div></div>
   </div>`;
   const rows = rep.byRoute.length
     ? `<table class="utbl"><thead><tr><th>${esc(T('th_route'))}</th><th>${esc(T('th_engine'))}</th><th>${esc(T('th_calls'))}</th><th>${esc(T('th_ok'))}</th><th>${esc(T('th_limits'))}</th><th>${esc(T('th_avg'))}</th><th>${esc(T('th_status'))}</th></tr></thead><tbody>
       ${rep.byRoute.map((r) => {
         const p = r.calls ? Math.round((r.ok / r.calls) * 100) + '%' : '—';
-        const lim = [r.rateLimits && `429:${r.rateLimits}`, r.quotas && `Q:${r.quotas}`, r.authExpired && `Auth:${r.authExpired}`].filter(Boolean).join(' ') || '—';
+        const lim = [r.rateLimits && `429:${r.rateLimits}`, r.quotas && `Q:${r.quotas}`, r.authExpired && `Auth:${r.authExpired}`, r.modelUnavailable && `404:${r.modelUnavailable}`].filter(Boolean).join(' ') || '—';
         const st = r.cooldown ? `<span class="pill warn">${esc(r.cooldown.kind)}</span>` : `<span class="pill ok">${esc(T('ok_word'))}</span>`;
         return `<tr><td>${esc(r.routeId)}</td><td>${esc(r.engine)}</td><td>${r.calls}</td><td>${p}</td><td>${esc(lim)}</td><td>${(r.avgDurationMs / 1000).toFixed(1)}s</td><td>${st}</td></tr>`;
       }).join('')}</tbody></table>`
@@ -297,7 +301,38 @@ function usageView() {
       ${renderMeter('guard_openrouter_free', orf.pct, `${Number(orf.used24h || 0)} / ${Number(orf.dailyLimit || 0)} · ${Number(orf.used1m || 0)} / ${Number(orf.rpmLimit || 20)} RPM`, orf)}
     </div>`;
   }
-  return bar + guardrailsHtml + kpis + rows + balHtml + geminiHtml;
+  const traces = S.state?.recentTraces || [];
+  let tracesHtml = '';
+  if (traces.length) {
+    tracesHtml = `<div class="recent" style="margin-top:8px"><strong>${esc(T('trace_waterfall'))}</strong>${traces.slice(0, 6).map((tr) => {
+      const totalMs = tr.spans.reduce((s, x) => s + (Number(x.durationMs) || 0), 0) || 1;
+      const bars = tr.spans.map((sp) => {
+        const pct = Math.max(4, Math.round(((Number(sp.durationMs) || 0) / totalMs) * 100));
+        const cls = sp.status === 'ok' ? 'ok' : 'bad';
+        return `<div class="trace-span" title="${esc(sp.routeId)} (${esc(sp.kind)} · ${sp.durationMs}ms${sp.ttftMs ? ` · TTFT ${sp.ttftMs}ms` : ''})"><span class="trace-bar ${cls}" style="width:${pct}%"></span><span class="trace-lbl">${esc(sp.routeId)} (${(Number(sp.durationMs || 0) / 1000).toFixed(1)}s)</span></div>`;
+      }).join('');
+      return `<div class="trace-row"><div class="model" style="font-size:10px">${esc(tr.traceId.slice(0, 12))}…</div>${bars}</div>`;
+    }).join('')}</div>`;
+  }
+  return bar + guardrailsHtml + kpis + rows + balHtml + geminiHtml + tracesHtml;
+}
+
+function matrixView(st) {
+  const strategy = st?.routingStrategy || 'adaptive';
+  const pools = Object.entries(st?.circuitBreakers?.pools || {});
+  const poolHtml = pools.length
+    ? pools.map(([p, info]) => `<span class="pill ${info.state === 'OPEN' ? 'bad' : 'warn'}">${esc(p)}: ${esc(info.state)}</span>`).join(' ')
+    : `<span class="pill ok">${esc(T('pools_healthy'))}</span>`;
+  const rows = getTierNames(st).map((tn) => {
+    const t = st.tiers?.[tn] || { routes: [], fallbackTier: null };
+    const topRoutes = (t.routes || []).slice(0, 3).map((id) => {
+      const sc = st.adaptiveScores?.[id];
+      return `${esc(id)}${sc?.eligible ? ` (${Number(sc.score).toFixed(2)})` : ''}`;
+    }).join(' → ');
+    return `<tr><td><strong>${esc(tierLabel(tn))}</strong></td><td>${esc(t.fallbackTier || '—')}</td><td>${(t.routes || []).length}</td><td class="model">${topRoutes || '—'}</td></tr>`;
+  }).join('');
+  return `<div class="tier-bar"><strong>${esc(T('tab_matrix'))}</strong><span class="pill info">strategy: ${esc(strategy)}</span><span class="sp"></span>${poolHtml}</div>
+    <table class="utbl"><thead><tr><th>Tier</th><th>Fallback</th><th>Routes</th><th>Top routes (EWMA)</th></tr></thead><tbody>${rows}</tbody></table>`;
 }
 
 const KEY_PROVIDERS = [
@@ -415,12 +450,15 @@ function render() {
   const tabsHtml = `<div class="tabs">
     <button class="${S.tab === 'all' ? 'on' : ''}" data-act="tab" data-id="all">${esc(T('tab_all', { n: st.routes.length }))}</button>
     ${tierNames.map((tn) => `<button class="${S.tab === tn ? 'on' : ''}" data-act="tab" data-id="${tn}">${esc(tierLabel(tn))} (${st.tiers?.[tn]?.routes?.length || 0})</button>`).join('')}
+    <button class="${S.tab === 'matrix' ? 'on' : ''}" data-act="tab" data-id="matrix">${esc(T('tab_matrix'))}</button>
     <button class="${S.tab === 'usage' ? 'on' : ''}" data-act="tab" data-id="usage">${esc(T('tab_usage'))}</button>
   </div>`;
 
   let body = '';
   if (S.tab === 'usage') {
     body = usageView();
+  } else if (S.tab === 'matrix') {
+    body = matrixView(st);
   } else if (tierNames.includes(S.tab)) {
     body = tierView(st, S.tab);
   } else {
@@ -433,7 +471,7 @@ function render() {
 
   root.innerHTML = `
     <div class="top">
-      <span class="brand">${agyroIconSvg(22)}<h1>agyro</h1></span>
+      <span class="brand">${agyroIconSvg(22)}<h1>agyro <small style="font-weight:400;opacity:.7">v${esc(st.version || '3.0.0')}</small></h1></span>
       ${enginePills}
       <span class="pill">${esc(T('enabled_count', { a: enabled, b: st.routes.length }))}</span>
       ${savedPill}

@@ -48,9 +48,16 @@ function isSensitiveReadPath(absPath) {
   return false;
 }
 
-function isSessionProgressPath(absPath, s) {
+function isSessionProgressPath(absPath, s, isReadOnlyKind = false) {
   if (!s?.progressPath) return false;
-  return path.resolve(absPath).toLowerCase() === path.resolve(s.progressPath).toLowerCase();
+  const target = path.resolve(absPath).toLowerCase();
+  const exact = path.resolve(s.progressPath).toLowerCase();
+  if (target === exact) return true;
+  if (isReadOnlyKind) {
+    const dir = path.dirname(exact);
+    if (target === dir || isInside(target, dir)) return true;
+  }
+  return false;
 }
 
 function normalizeSafetyParams(params) {
@@ -97,12 +104,52 @@ const ttlTimer = setInterval(() => {
 }, 30000);
 ttlTimer.unref();
 
-function kill(s) {
+function killTreeForce(pid) {
+  if (!pid || pid <= 0) return;
+  if (process.platform === 'win32') {
+    try {
+      const tk = spawn('taskkill', ['/PID', String(pid), '/T', '/F'], {
+        windowsHide: true, stdio: 'ignore', detached: true,
+      });
+      tk.unref?.();
+    } catch { /* process already exited */ }
+  } else {
+    try { process.kill(pid, 'SIGKILL'); } catch { /* ignore */ }
+  }
+}
+
+function kill(s, { graceful = true } = {}) {
+  if (s.killed) return;
+  s.killed = true;
   if (s.stallTimer) { clearTimeout(s.stallTimer); s.stallTimer = null; }
   if (s.monitorTimer) { clearInterval(s.monitorTimer); s.monitorTimer = null; }
+  if (s.abortCleanup) { try { s.abortCleanup(); } catch { /* ignore */ } s.abortCleanup = null; }
   allSessions.delete(s);
-  try { s.child.stdin.end(); } catch { /* ignore */ }
-  try { s.child.kill(); } catch { /* ignore */ }
+  const child = s.child;
+  if (!child || child.exitCode != null || child.signalCode != null) return;
+  if (graceful && child.pid) {
+    if (s.id) {
+      try {
+        child.stdin?.write?.(JSON.stringify({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId: s.id } }) + '\n');
+      } catch { /* ignore */ }
+    }
+    try { child.stdin?.end?.(); } catch { /* ignore */ }
+    const engineName = String(s.route?.engine || s.acpCfg?.engine || '').toLowerCase();
+    const graceMs = engineName === 'freebuff' ? 2500 : 1500;
+    const pid = child.pid;
+    const forceTimer = setTimeout(() => {
+      if (child.exitCode == null && child.signalCode == null) {
+        killTreeForce(pid);
+        try { child.kill(); } catch { /* ignore */ }
+      }
+    }, graceMs);
+    forceTimer.unref?.();
+    child.once?.('exit', () => clearTimeout(forceTimer));
+  } else {
+    try { child.stdin?.end?.(); } catch { /* ignore */ }
+    killTreeForce(child.pid);
+    try { child.kill(); } catch { /* ignore */ }
+  }
 }
 
 // Every string that leaves this module goes through here first.
@@ -355,7 +402,7 @@ function handleAgentRequest(s, msg) {
             safe = false; pauseReason = `protected_path:${p}`; break;
           }
         }
-        if (isSessionProgressPath(abs, s)) continue;
+        if (isSessionProgressPath(abs, s, isReadOnlyKind)) continue;
         if (!isInside(abs, s.cwd)) {
           if (isReadOnlyKind && policy === 'turbo') {
             if (isSensitiveReadPath(abs)) { safe = false; pauseReason = `sensitive_read:${p}`; break; }
@@ -404,6 +451,10 @@ function collect(s, msg) {
   const u = msg.params?.update;
   if (!u) return;
   switch (u.sessionUpdate) {
+    case 'heartbeat':
+      // Liveness signal from non-streaming shims (Perch, Freebuff): resets stall watchdog without polluting output text.
+      s.lastActivityAt = Date.now();
+      break;
     case 'agent_thought_chunk':
       s.runningTools.clear();
       break;
@@ -502,6 +553,7 @@ export function runAcp({
   extraSecrets = [], mcpServers = [], permissionPolicy = null, progressPath = null,
   fileContextMode = 'auto', tier = 'auto', engineName = '',
   monitorIntervalMs = DEFAULT_MONITOR_INTERVAL_MS, hardTimeoutCapMs = null,
+  externalSignal = null,
 }) {
   const engine = engineCfg || acpCfg;
   const rawPolicy = (permissionPolicy && permissionPolicy !== 'inherit')
@@ -533,6 +585,20 @@ export function runAcp({
   };
   registerAcpSecrets(s.secrets);
   allSessions.add(s);
+  if (externalSignal) {
+    const onAbort = () => {
+      if (s.settled) return;
+      s.settle?.(withProgress(s, { status: 'error', reasonType: 'cancelled', error: 'cancelled by caller' }));
+      pausedSessions.delete(s.id);
+      kill(s, { graceful: true });
+    };
+    if (externalSignal.aborted) {
+      onAbort();
+      return Promise.resolve({ status: 'error', reasonType: 'cancelled', error: 'cancelled by caller', partialText: '', tools: [] });
+    }
+    externalSignal.addEventListener('abort', onAbort, { once: true });
+    s.abortCleanup = () => externalSignal.removeEventListener('abort', onAbort);
+  }
   child.stdout.setEncoding('utf8');
   child.stdout.on('data', (d) => {
     s.buf += d;
@@ -568,7 +634,7 @@ export function runAcp({
   const outcome = armOutcome(s, timeoutMs);
   (async () => {
     try {
-      await request(s, 'initialize', { protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: 'agyro', version: '2.3.0' } });
+      await request(s, 'initialize', { protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: 'agyro', version: '3.0.0' } });
       let ns;
       const desiredMcp = engine.supportsMcp === false ? [] : (Array.isArray(mcpServers) && mcpServers.length ? mcpServers : []);
       try {
@@ -741,6 +807,6 @@ export function probeAcpHandshake(acpCfg, timeoutMs = 15000, route = null) {
         if (m.id === 2) finish({ ok: Boolean(m.result?.sessionId), detail: 'initialize + session/new OK' });
       }
     });
-    wr({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: 'agyro', version: '2.3.0' } } });
+    wr({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: 'agyro', version: '3.0.0' } } });
   });
 }

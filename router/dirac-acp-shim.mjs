@@ -162,12 +162,21 @@ async function startGeminiAdapter(upstreamBaseUrl) {
       const headers = { ...req.headers };
       delete headers.host;
       delete headers['content-length'];
-      const upstream = await fetch(base + req.url, {
-        method: req.method,
-        headers,
-        body: body || undefined,
-        signal: AbortSignal.timeout(Number(process.env.DIRAC_UPSTREAM_TIMEOUT_MS) || 120000),
-      });
+      const ttfbMs = Number(process.env.DIRAC_UPSTREAM_TIMEOUT_MS) || 120000;
+      const upstreamCtrl = new AbortController();
+      const ttfbTimer = setTimeout(() => upstreamCtrl.abort(new Error(`TTFB timeout after ${ttfbMs}ms`)), ttfbMs);
+      ttfbTimer.unref?.();
+      let upstream;
+      try {
+        upstream = await fetch(base + req.url, {
+          method: req.method,
+          headers,
+          body: body || undefined,
+          signal: upstreamCtrl.signal,
+        });
+      } finally {
+        clearTimeout(ttfbTimer);
+      }
       const respHeaders = {};
       upstream.headers.forEach((v, k) => {
         if (k !== 'content-encoding' && k !== 'transfer-encoding' && k !== 'content-length') {
@@ -176,7 +185,19 @@ async function startGeminiAdapter(upstreamBaseUrl) {
       });
       res.writeHead(upstream.status, respHeaders);
       if (upstream.body) {
-        Readable.fromWeb(upstream.body).pipe(res);
+        const nodeStream = Readable.fromWeb(upstream.body);
+        nodeStream.on('error', (streamErr) => {
+          try { if (!res.destroyed) res.destroy(streamErr); } catch { /* ignore */ }
+        });
+        res.on('error', () => {
+          try { upstreamCtrl.abort(); } catch { /* ignore */ }
+        });
+        res.on('close', () => {
+          if (!res.writableEnded) {
+            try { upstreamCtrl.abort(); } catch { /* ignore */ }
+          }
+        });
+        nodeStream.pipe(res);
       } else {
         res.end();
       }
@@ -336,10 +357,25 @@ child.stdout.on('end', () => {
   }
 });
 
+let exiting = false;
 const forward = (sig) => {
-  try { child.kill(sig); } catch { /* ignore */ }
+  if (exiting) return;
+  exiting = true;
+  if (child.exitCode === null && child.signalCode === null) {
+    if (process.platform === 'win32' && child.pid) {
+      try {
+        const tk = spawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], {
+          windowsHide: true, stdio: 'ignore', detached: true,
+        });
+        tk.unref?.();
+      } catch { /* ignore */ }
+    }
+    try { child.kill(sig); } catch { /* ignore */ }
+  }
   closeAdapter();
 };
+process.stdin.on('end', () => forward('SIGTERM'));
+process.stdin.on('close', () => forward('SIGTERM'));
 process.on('SIGINT', () => forward('SIGINT'));
 process.on('SIGTERM', () => forward('SIGTERM'));
 

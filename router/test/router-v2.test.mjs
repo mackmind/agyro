@@ -23,7 +23,10 @@ import { MCP_PROFILES } from '../mcp-profiles.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, '..');
-const CFG = loadConfig(path.join(ROOT, 'models.example.json'));
+const CONFIG_FILE = fs.existsSync(path.join(ROOT, 'models.example.json'))
+  ? path.join(ROOT, 'models.example.json')
+  : path.join(ROOT, 'models.json');
+const CFG = loadConfig(CONFIG_FILE);
 const FIXTURE = loadConfig(path.join(HERE, 'fixtures', 'models.fixture.json'));
 
 test('tiers: selection, fallback chain, confidentialOnly, cooldown skipping', () => {
@@ -67,7 +70,7 @@ test('live models.json schema & invariants', () => {
   process.stderr.write = (chunk) => { warnings.push(String(chunk)); return true; };
   let live;
   try {
-    live = loadConfig(path.join(ROOT, 'models.example.json'));
+    live = loadConfig(CONFIG_FILE);
   } finally {
     process.stderr.write = origWrite;
   }

@@ -9,6 +9,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
+import { createCircuitBreakerStore, poolIdForRoute } from './circuit-breaker.mjs';
+import { exportOtlpSpan } from './otel-exporter.mjs';
 const execFileAsync = promisify(execFile);
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -20,13 +22,30 @@ export function getCooldownsPath() {
 }
 const SUMMARY_PATH = path.join(RUNS_DIR, 'usage-summary.json');
 const BALANCE_CACHE_TTL_MS = 5 * 60 * 1000;
+const SILICONFLOW_PROBE_TTL_MS = 30 * 60 * 1000;
 
 const cooldowns = new Map(); // routeId -> { untilMs, kind, reason, updatedAt }
+const cbStore = createCircuitBreakerStore();
 let activeCooldownsPath = null;
 let lastEnvCooldownsPath = null;
 let ledgerCache = { path: null, mtimeMs: -1, size: -1, entries: [] };
 let balanceCache = { fetchedAt: 0, data: null };
+let siliconflowProbeCache = { fetchedAt: 0, data: null };
 let inFlightBalancePromise = null;
+
+function cbPathForCooldownsPath(cdPath) {
+  return path.join(path.dirname(cdPath || getCooldownsPath()), 'circuit-breakers.json');
+}
+
+export function getCircuitBreakerSnapshot(now = Date.now()) {
+  syncCooldownsForEnv();
+  return cbStore.snapshot(now);
+}
+
+export function getCircuitBreakerStore() {
+  syncCooldownsForEnv();
+  return cbStore;
+}
 
 function readCooldownsFile(p) {
   const map = new Map();
@@ -47,6 +66,7 @@ function readCooldownsFile(p) {
 function loadCooldownsFromPath(p) {
   cooldowns.clear();
   for (const [id, c] of readCooldownsFile(p)) cooldowns.set(id, c);
+  cbStore.load(cbPathForCooldownsPath(p));
   activeCooldownsPath = p;
 }
 
@@ -114,6 +134,7 @@ export function getRouteCooldown(routeId) {
 export function clearRouteCooldown(routeId) {
   syncCooldownsForEnv();
   const deleted = cooldowns.delete(routeId);
+  cbStore.clear(routeId);
   if (deleted) persistCooldowns();
   return deleted;
 }
@@ -124,9 +145,11 @@ export function clearAllCooldowns({ kind = null } = {}) {
   for (const [id, c] of [...cooldowns.entries()]) {
     if (!kind || c.kind === kind) {
       cooldowns.delete(id);
+      cbStore.clear(id);
       cleared++;
     }
   }
+  if (!kind) cbStore.clear();
   if (cleared) persistCooldowns();
   return cleared;
 }
@@ -246,17 +269,81 @@ export function computeExhaustedProviders(balances, guardrails = null) {
   return out;
 }
 
+function inferBillingMode(ev = {}) {
+  if (ev.billingMode === 'free' || ev.billingMode === 'paid' || ev.billingMode === 'credits') {
+    return ev.billingMode;
+  }
+  const id = String(ev.routeId || '').toLowerCase();
+  const model = String(ev.model || '').toLowerCase();
+  const eng = String(ev.engine || '').toLowerCase();
+  if (id.includes('-free') || model.includes(':free') || model.endsWith('-free') || id.includes('promo-model')) return 'free';
+  if (eng === 'opencode' && (id.includes('free') || model.includes('free') || id.includes('lightning'))) return 'free';
+  if (eng === 'freebuff' || eng === 'perch' || eng === 'vibe') return 'free';
+  if (eng === 'dirac') return 'credits';
+  if (ev.apiKeyEnv === 'DEEPSEEK_API_KEY' || ev.apiKeyEnv === 'META_API_KEY' || ev.apiKeyEnv === 'SILICONFLOW_API_KEY') return 'paid';
+  if (id.startsWith('rest-muse-') || id.startsWith('rest-deepseek-') || id.startsWith('rest-siliconflow-')) return 'paid';
+  if (eng === 'commandcode' && (id.includes('deepseek') || id.includes('muse') || id.includes('ember'))) return 'paid';
+  return 'credits';
+}
+
+export function rotateLedgerIfNeeded(ledgerPath = getLedgerPath(), { now = Date.now() } = {}) {
+  try {
+    if (!fs.existsSync(ledgerPath)) return { rotated: false, archived: 0 };
+    const d = new Date(now);
+    const pad = (n) => String(n).padStart(2, '0');
+    const curMonth = `${d.getFullYear()}-${pad(d.getMonth() + 1)}`;
+    const raw = fs.readFileSync(ledgerPath, 'utf8');
+    const lines = raw.split(/\r?\n/).filter((l) => l.trim());
+    if (!lines.length) return { rotated: false, archived: 0 };
+    const currentLines = [];
+    const archiveByMonth = new Map();
+    for (const line of lines) {
+      let ev;
+      try { ev = JSON.parse(line); } catch { currentLines.push(line); continue; }
+      const ts = String(ev?.ts || '');
+      const month = /^\d{4}-\d{2}/.test(ts) ? ts.slice(0, 7) : curMonth;
+      if (month < curMonth) {
+        if (!archiveByMonth.has(month)) archiveByMonth.set(month, []);
+        archiveByMonth.get(month).push(line);
+      } else {
+        currentLines.push(line);
+      }
+    }
+    if (!archiveByMonth.size) return { rotated: false, archived: 0 };
+    const archiveDir = path.join(path.dirname(ledgerPath), 'archive');
+    fs.mkdirSync(archiveDir, { recursive: true });
+    let archived = 0;
+    for (const [month, mLines] of archiveByMonth) {
+      const archPath = path.join(archiveDir, `usage-ledger-${month}.jsonl`);
+      fs.appendFileSync(archPath, mLines.join('\n') + '\n', 'utf8');
+      archived += mLines.length;
+    }
+    const tmp = `${ledgerPath}.tmp`;
+    fs.writeFileSync(tmp, currentLines.length ? currentLines.join('\n') + '\n' : '', 'utf8');
+    fs.renameSync(tmp, ledgerPath);
+    ledgerCache = { path: null, mtimeMs: -1, size: -1, entries: [] };
+    return { rotated: true, archived, months: [...archiveByMonth.keys()] };
+  } catch {
+    return { rotated: false, archived: 0 };
+  }
+}
+
 export function recordUsageEvent(ev = {}, { ledgerPath = getLedgerPath(), skipCooldown = false } = {}) {
   const now = Date.now();
+  const poolId = ev.poolId || poolIdForRoute({ id: ev.routeId, engine: ev.engine, model: ev.model, tags: ev.tags, apiKeyEnv: ev.apiKeyEnv });
   const entry = {
     ts: ev.ts || new Date(now).toISOString(),
-    kind: ev.kind || 'delegate', // delegate | review | fix_loop | memory_verify | quality_gate
+    kind: ev.kind || 'delegate', // delegate | review | fix_loop | memory_verify | quality_gate | batch
     routeId: ev.routeId || 'unknown',
     engine: ev.engine || 'unknown',
     model: ev.model || 'unknown',
+    family: ev.family || null,
+    billingMode: inferBillingMode(ev),
+    poolId,
     tier: ev.tier || 'default',
     status: ev.status || 'ok', // ok | error | needs_decision
     durationMs: Number(ev.durationMs) || 0,
+    ttftMs: ev.ttftMs != null && Number.isFinite(Number(ev.ttftMs)) ? Number(ev.ttftMs) : null,
     reasonType: ev.reasonType || null,
     limitKind: ev.limitKind || null,
     inputTokens: Number(ev.inputTokens) || 0,
@@ -266,6 +353,11 @@ export function recordUsageEvent(ev = {}, { ledgerPath = getLedgerPath(), skipCo
     tokensEstimated: Boolean(ev.tokensEstimated),
     savedAgyTurn: Boolean(ev.savedAgyTurn),
     rateLimitHeaders: ev.rateLimitHeaders || null,
+    traceId: ev.traceId || null,
+    spanId: ev.spanId || null,
+    parentSpanId: ev.parentSpanId || null,
+    w1Passed: typeof ev.w1Passed === 'boolean' ? ev.w1Passed : null,
+    w2BlockingCount: ev.w2BlockingCount != null && Number.isFinite(Number(ev.w2BlockingCount)) ? Number(ev.w2BlockingCount) : null,
   };
   if (ev.costUsd !== undefined && ev.costUsd !== null && Number.isFinite(Number(ev.costUsd))) {
     entry.costUsd = Number(ev.costUsd);
@@ -281,6 +373,7 @@ export function recordUsageEvent(ev = {}, { ledgerPath = getLedgerPath(), skipCo
     cdPath = cooldownsPathForLedger(ledgerPath);
     ensureCooldownsPathLoaded(cdPath);
     if (entry.status === 'ok') {
+      cbStore.recordSuccess(entry.routeId, { poolId: entry.poolId, now });
       const rlHeaders = entry.rateLimitHeaders;
       const isExplicitZero = rlHeaders && ['x-ratelimit-remaining-requests', 'ratelimit-remaining', 'x-ratelimit-remaining-tokens'].some((k) => {
         const raw = rlHeaders[k];
@@ -294,6 +387,13 @@ export function recordUsageEvent(ev = {}, { ledgerPath = getLedgerPath(), skipCo
           reason: 'Proactive cooldown: rate-limit remaining=0 on HTTP 200',
           updatedAt: entry.ts,
         });
+        cbStore.recordFailure(entry.routeId, {
+          poolId: entry.poolId,
+          kind: 'rate_limit',
+          retryAfterMs: delaySec * 1000,
+          reason: 'Proactive cooldown: rate-limit remaining=0 on HTTP 200',
+          now,
+        });
         cdMutated = true;
       } else if (cooldowns.delete(entry.routeId)) {
         cdMutated = true;
@@ -306,6 +406,13 @@ export function recordUsageEvent(ev = {}, { ledgerPath = getLedgerPath(), skipCo
         reason: 'HTTP 429 / rate limit',
         updatedAt: entry.ts,
       });
+      cbStore.recordFailure(entry.routeId, {
+        poolId: entry.poolId,
+        kind: 'rate_limit',
+        retryAfterMs: retrySec * 1000,
+        reason: 'HTTP 429 / rate limit',
+        now,
+      });
       cdMutated = true;
     } else if (entry.limitKind === 'quota') {
       cooldowns.set(entry.routeId, {
@@ -313,6 +420,13 @@ export function recordUsageEvent(ev = {}, { ledgerPath = getLedgerPath(), skipCo
         untilMs: now + 30 * 60 * 1000,
         reason: 'Quota / credits exhausted',
         updatedAt: entry.ts,
+      });
+      cbStore.recordFailure(entry.routeId, {
+        poolId: entry.poolId,
+        kind: 'quota',
+        retryAfterMs: 30 * 60 * 1000,
+        reason: 'Quota / credits exhausted',
+        now,
       });
       cdMutated = true;
     } else if (entry.limitKind === 'auth_expired') {
@@ -322,6 +436,12 @@ export function recordUsageEvent(ev = {}, { ledgerPath = getLedgerPath(), skipCo
         reason: 'Session token expired — refresh login',
         updatedAt: entry.ts,
       });
+      cbStore.recordFailure(entry.routeId, {
+        poolId: entry.poolId,
+        kind: 'auth_expired',
+        reason: 'Session token expired — refresh login',
+        now,
+      });
       cdMutated = true;
     } else if (entry.limitKind === 'model_unavailable') {
       cooldowns.set(entry.routeId, {
@@ -330,7 +450,21 @@ export function recordUsageEvent(ev = {}, { ledgerPath = getLedgerPath(), skipCo
         reason: 'Model unavailable / retired (HTTP 404)',
         updatedAt: entry.ts,
       });
+      cbStore.recordFailure(entry.routeId, {
+        poolId: entry.poolId,
+        kind: 'model_unavailable',
+        retryAfterMs: 30 * 60 * 1000,
+        reason: 'Model unavailable / retired (HTTP 404)',
+        now,
+      });
       cdMutated = true;
+    } else if (entry.status === 'error') {
+      cbStore.recordFailure(entry.routeId, {
+        poolId: entry.poolId,
+        kind: entry.reasonType || 'error',
+        reason: entry.note || entry.reasonType || 'error',
+        now,
+      });
     }
   }
   if (cdMutated) persistCooldowns(cdPath);
@@ -339,7 +473,53 @@ export function recordUsageEvent(ev = {}, { ledgerPath = getLedgerPath(), skipCo
     fs.mkdirSync(path.dirname(ledgerPath), { recursive: true });
     fs.appendFileSync(ledgerPath, JSON.stringify(entry) + '\n', 'utf8');
   } catch { /* non-fatal */ }
+
+  if (process.env.AGYRO_OTLP_ENDPOINT) {
+    exportOtlpSpan(entry).catch(() => {});
+  }
   return entry;
+}
+
+export function computeAdaptiveRouteScores({ ledgerPath = getLedgerPath(), gamma = 0.85, minSamples = 5, windowDays = 14, now = Date.now() } = {}) {
+  const cutoff = now - windowDays * 24 * 3600 * 1000;
+  const g = Math.min(0.99, Math.max(0.1, Number(gamma) || 0.85));
+  const byRoute = new Map();
+  for (const ev of readLedgerEntries(ledgerPath)) {
+    if (!ev?.routeId || ev.routeId === 'unknown') continue;
+    const tsMs = Date.parse(ev.ts || '');
+    if (!Number.isFinite(tsMs) || tsMs < cutoff || tsMs > now) continue;
+    if (!byRoute.has(ev.routeId)) byRoute.set(ev.routeId, []);
+    byRoute.get(ev.routeId).push({ tsMs, ev });
+  }
+  const out = {};
+  for (const [routeId, items] of byRoute) {
+    items.sort((a, b) => a.tsMs - b.tsMs);
+    let ewmaOk = 0.5;
+    let ewmaLatencyMs = 15000;
+    let ewmaW1 = 1.0;
+    let samples = 0;
+    for (const { ev } of items) {
+      samples++;
+      const okVal = ev.status === 'ok' ? 1 : 0;
+      const lat = Math.min(180_000, Math.max(100, Number(ev.durationMs) || 15000));
+      ewmaOk = g * ewmaOk + (1 - g) * okVal;
+      ewmaLatencyMs = g * ewmaLatencyMs + (1 - g) * lat;
+      if (typeof ev.w1Passed === 'boolean') {
+        ewmaW1 = g * ewmaW1 + (1 - g) * (ev.w1Passed ? 1 : 0);
+      }
+    }
+    const latencyFactor = 1 / (1 + ewmaLatencyMs / 60_000);
+    const score = Number((0.65 * ewmaOk + 0.25 * latencyFactor + 0.10 * ewmaW1).toFixed(4));
+    out[routeId] = {
+      samples,
+      eligible: samples >= minSamples,
+      ewmaOk: Number(ewmaOk.toFixed(3)),
+      ewmaLatencyMs: Math.round(ewmaLatencyMs),
+      ewmaW1: Number(ewmaW1.toFixed(3)),
+      score,
+    };
+  }
+  return out;
 }
 
 function periodCutoffMs(period) {
@@ -522,6 +702,80 @@ async function safeJsonGet(url, headers, timeoutMs = 6000) {
   }
 }
 
+export async function probeSiliconFlowBalance({
+  apiKey = process.env.SILICONFLOW_API_KEY,
+  fetchImpl = fetch,
+  force = false,
+  model = 'deepseek-ai/DeepSeek-V4.1-Flash',
+  now = Date.now(),
+} = {}) {
+  if (!apiKey) return { ok: false, error: 'SILICONFLOW_API_KEY not set' };
+  if (!force && siliconflowProbeCache.data && now - siliconflowProbeCache.fetchedAt < SILICONFLOW_PROBE_TTL_MS) {
+    return { ...siliconflowProbeCache.data, cached: true };
+  }
+  const headers = { Authorization: `Bearer ${apiKey}` };
+  let r;
+  try {
+    const resp = await fetchImpl('https://api.siliconflow.com/v1/user/info', { headers, signal: AbortSignal.timeout(6000) });
+    r = { ok: resp.ok, status: resp.status, data: resp.ok ? await resp.json() : null };
+  } catch (e) {
+    return { ok: false, error: e?.message || 'fetch failed' };
+  }
+  if (r.ok && r.data?.data) {
+    const d = r.data.data;
+    const res = { ok: true, balance: d.balance ?? null, chargeBalance: d.chargeBalance ?? null, totalBalance: d.totalBalance ?? null };
+    siliconflowProbeCache = { fetchedAt: now, data: res };
+    return res;
+  }
+  if (r.status === 410) {
+    try {
+      const probe = await fetchImpl('https://api.siliconflow.com/v1/chat/completions', {
+        method: 'POST',
+        headers: { ...headers, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ model, messages: [{ role: 'user', content: 'hi' }], max_tokens: 1 }),
+        signal: AbortSignal.timeout(8000),
+      });
+      if (probe.status === 402) {
+        const res = {
+          ok: true,
+          balance: 0,
+          totalBalance: 0,
+          insufficientCredits: true,
+          note: 'insufficient balance (HTTP 402; /user/info retired)',
+        };
+        siliconflowProbeCache = { fetchedAt: now, data: res };
+        return res;
+      }
+      if (probe.ok) {
+        const res = {
+          ok: true,
+          balance: null,
+          totalBalance: null,
+          insufficientCredits: false,
+          note: 'active (HTTP 200; /user/info retired)',
+        };
+        siliconflowProbeCache = { fetchedAt: now, data: res };
+        return res;
+      }
+      return { ok: false, error: `balance endpoint deprecated (HTTP 410), probe HTTP ${probe.status}` };
+    } catch (e) {
+      return { ok: false, error: `balance endpoint deprecated (HTTP 410), probe failed: ${e?.message || 'error'}` };
+    }
+  }
+  try {
+    const fb = await fetchImpl('https://api.siliconflow.cn/v1/user/info', { headers, signal: AbortSignal.timeout(6000) });
+    if (fb.ok) {
+      const d = (await fb.json())?.data;
+      if (d) {
+        const res = { ok: true, balance: d.balance ?? null, chargeBalance: d.chargeBalance ?? null, totalBalance: d.totalBalance ?? null };
+        siliconflowProbeCache = { fetchedAt: now, data: res };
+        return res;
+      }
+    }
+  } catch { /* ignore */ }
+  return { ok: false, error: r.status ? `balance endpoint unavailable (HTTP ${r.status})` : 'balance endpoint unavailable' };
+}
+
 export async function fetchExternalBalances({ force = false, opencodeBin = null } = {}) {
   if (!force && balanceCache.data && Date.now() - balanceCache.fetchedAt < BALANCE_CACHE_TTL_MS) {
     return { ...balanceCache.data, cached: true };
@@ -598,27 +852,7 @@ export async function fetchExternalBalances({ force = false, opencodeBin = null 
 
   if (process.env.SILICONFLOW_API_KEY) {
     tasks.push((async () => {
-      const headers = {
-        Authorization: `Bearer ${process.env.SILICONFLOW_API_KEY}`,
-      };
-      let r = await safeJsonGet('https://api.siliconflow.com/v1/user/info', headers);
-      let d = r.ok ? r.data?.data : null;
-      if (!d) {
-        const fb = await safeJsonGet('https://api.siliconflow.cn/v1/user/info', headers);
-        if (fb.ok && fb.data?.data) {
-          r = fb;
-          d = fb.data.data;
-        } else {
-          out.providers.siliconflow = { ok: false, error: r.status === 410 ? 'balance endpoint deprecated (HTTP 410)' : 'balance endpoint unavailable' };
-          return;
-        }
-      }
-      out.providers.siliconflow = {
-        ok: true,
-        balance: d.balance ?? null,
-        chargeBalance: d.chargeBalance ?? null,
-        totalBalance: d.totalBalance ?? null,
-      };
+      out.providers.siliconflow = await probeSiliconFlowBalance({ apiKey: process.env.SILICONFLOW_API_KEY, force });
     })());
   }
 
@@ -685,11 +919,35 @@ export function computeMonthlyBudgetStatus(cfg, { family = 'gemini', ledgerPath 
   const monthStart = new Date(d.getFullYear(), d.getMonth(), 1).getTime();
   const monthEnd = new Date(d.getFullYear(), d.getMonth() + 1, 1).getTime();
 
-  const belongs = (ev) => {
-    const hay = `${ev.routeId || ''} ${ev.model || ''}`.toLowerCase();
-    if (hay.includes(famLc)) return true;
+  const isFreeEvent = (ev) => {
+    if (ev.billingMode === 'free') return true;
+    const id = String(ev.routeId || '').toLowerCase();
+    const model = String(ev.model || '').toLowerCase();
     const eng = String(ev.engine || '').toLowerCase();
-    return eng === famLc || eng.includes(famLc) || (famLc === 'gemini' && eng === 'dirac');
+    if (id.includes('-free') || model.includes(':free') || model.endsWith('-free') || id.includes('promo-model')) return true;
+    if (eng === 'opencode' || eng === 'freebuff' || eng === 'perch' || eng === 'vibe') return true;
+    return false;
+  };
+
+  const belongs = (ev) => {
+    const id = String(ev.routeId || '').toLowerCase();
+    const model = String(ev.model || '').toLowerCase();
+    const eng = String(ev.engine || '').toLowerCase();
+    const hay = `${id} ${model}`;
+    if (famLc === 'deepseek') {
+      if (isFreeEvent(ev)) return false;
+      return hay.includes('deepseek') && (eng === 'commandcode' || eng === 'rest' || eng === 'deepseek');
+    }
+    if (famLc === 'meta') {
+      if (isFreeEvent(ev)) return false;
+      return hay.includes('meta') || hay.includes('muse') || hay.includes('ember');
+    }
+    if (famLc === 'gemini') {
+      if (isFreeEvent(ev)) return false;
+      return eng === 'dirac' || eng === 'gemini' || (eng === 'rest' && hay.includes('gemini'));
+    }
+    if (hay.includes(famLc)) return true;
+    return eng === famLc || eng.includes(famLc);
   };
 
   let calls = 0;
@@ -707,7 +965,8 @@ export function computeMonthlyBudgetStatus(cfg, { family = 'gemini', ledgerPath 
     const nonCachedInput = Math.max(0, inputTokens - cachedTokens);
     const outputTokens = Number(ev.outputTokens) || 0;
     const reasoningTokens = Number(ev.reasoningTokens) || 0;
-    spentUsd += (nonCachedInput * (Number(price.input) || 0)
+    const batchDiscount = ev.kind === 'batch' ? 0.5 : 1.0;
+    spentUsd += batchDiscount * (nonCachedInput * (Number(price.input) || 0)
       + cachedTokens * (Number(price.cached) || 0)
       + (outputTokens + reasoningTokens) * (Number(price.output) || 0)) / 1_000_000;
   }
