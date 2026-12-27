@@ -49,6 +49,7 @@
       "nodePath": "${NODE}",
       "cliScript": "path/to/perch-acp-shim/perch-acp-shim.mjs",
       "args": [],
+      "supportsMcp": false,
       "extraEnv": {
         "PERCH_BIN": "path/to/perch.cmd"
       },
@@ -69,6 +70,7 @@
       "nodePath": "${NODE}",
       "cliScript": "${HERE}/freebuff-acp-shim.mjs",
       "args": [],
+      "supportsMcp": false,
       "extraEnv": {
         "FREEBUFF_MCP_CLI": "path/to/freebuff-mcp/dist/src/cli.js",
         "FREEBUFF_MCP_CLI_MODE": "pty",
@@ -139,7 +141,8 @@
     }
   },
   "rest": {
-    "maxFileChars": 400000
+    "maxFileChars": 400000,
+    "defaultFileContextMode": "auto"
   },
   "cascade": [
     {

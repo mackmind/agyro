@@ -4,6 +4,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { pathToFileURL } from 'node:url';
 import { buildSanitizedEnv, isInside, isProtectedPath, loadImages, LIMIT_PATTERNS, LIMIT_TEXT_PATTERNS, classifyLimit, redactSecrets, collectSecretValues } from './config-loader.mjs';
+import { buildAcpFileContext } from './context-pack.mjs';
 
 // Shared safety rules (fail-open: the router must keep working when the file is absent).
 let decideAcpPermission = null;
@@ -499,6 +500,7 @@ export function runAcp({
   route, acpCfg, engineCfg, task, cwd, allowEdits, allowProtected, filePaths, imagePaths = [],
   reasoningEffort = 'max', contextWindow = 'max', stallTimeoutMs = 90000, onProgress = null,
   extraSecrets = [], mcpServers = [], permissionPolicy = null, progressPath = null,
+  fileContextMode = 'auto', tier = 'auto', engineName = '',
   monitorIntervalMs = DEFAULT_MONITOR_INTERVAL_MS, hardTimeoutCapMs = null,
 }) {
   const engine = engineCfg || acpCfg;
@@ -615,7 +617,13 @@ export function runAcp({
       s.lastActivityAt = Date.now();
       armStall(s);
       armMonitor(s);
-      const files = filePaths?.length ? `\n\nRelevant files (relative to ${cwd}):\n${filePaths.map((f) => '- ' + f).join('\n')}` : '';
+      const acpFiles = buildAcpFileContext({
+        filePaths, cwd, mode: fileContextMode, tier, engineName: engineName || route?.engine || '',
+      });
+      if (acpFiles.stats.outlinedFiles > 0) {
+        emitProgress(s, { type: 'context_pack', ...acpFiles.stats });
+      }
+      const files = acpFiles.text;
       const { images, notes } = loadImages(imagePaths, cwd);
       const noteText = notes.length ? `\n\n(Uwagi o obrazach: ${notes.join('; ')})` : '';
       const promptText = task + files + noteText;

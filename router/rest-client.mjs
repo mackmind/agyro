@@ -1,7 +1,6 @@
 // OpenAI-compatible REST client (Node built-in fetch).
-import fs from 'node:fs';
-import path from 'node:path';
 import { probeTcpPort, loadImages, classifyLimit, redactSecrets, MODEL_UNAVAILABLE_PATTERNS } from './config-loader.mjs';
+import { packRestFiles } from './context-pack.mjs';
 
 export const DECISION_MARKER = '[WYMAGANA DECYZJA SUBAGENTA]';
 
@@ -12,33 +11,12 @@ const DEFAULT_STALL_MS = 90000;
 const CHECKPOINT_EVERY_CHARS = 2000;
 
 // Body-level limit signal: a provider often returns 200/400 with the real reason in prose.
-const LIMIT_BODY_PATTERNS = /\b(429|402|rate[\s_-]*limit(?:ed|ing)?|quota|credit|too many requests|overloaded)\b/i;
+const LIMIT_BODY_PATTERNS = /\b(429|402|rate[\s_-]*limit(?:ed|ing)?|quota|credit|too many requests|overloaded|context[\s_-]*(?:length|window)|maximum context|prompt is too long|token limit)\b/i;
 
 const SYSTEM_PROMPT =
   'You are a senior software engineer acting as a delegated sub-agent. Return complete, ready-to-apply code (or unified diffs / full files) or a concise analysis. ' +
   'Do not invent file contents you were not given. If a critical requirement is genuinely ambiguous and you cannot proceed safely, reply ONLY with: ' +
   `"${DECISION_MARKER}: <your precise question and options>".`;
-
-function embedFiles(filePaths, cwd, maxFileChars) {
-  if (!Array.isArray(filePaths) || !filePaths.length) return '';
-  let used = 0;
-  const parts = [];
-  for (const fp of filePaths) {
-    const abs = path.resolve(cwd || process.cwd(), fp);
-    try {
-      let txt = fs.readFileSync(abs, 'utf8');
-      const room = maxFileChars - used;
-      if (room <= 0) { parts.push(`\n--- ${abs} (omitted: size cap reached) ---`); continue; }
-      let note = '';
-      if (txt.length > room) { txt = txt.slice(0, room); note = '\n[... truncated ...]'; }
-      used += txt.length;
-      parts.push(`\n--- FILE: ${abs} ---\n${txt}${note}`);
-    } catch (e) {
-      parts.push(`\n--- FILE: ${abs} (unreadable: ${e.code || e.message}) ---`);
-    }
-  }
-  return '\n\nContext files:' + parts.join('\n');
-}
 
 function mapReasoningEffort(effort, route) {
   if (!effort || effort === 'off') return null;
@@ -169,7 +147,11 @@ async function readBody(res, stallMs, onProgress, abortController = null) {
   };
 }
 
-export async function callRest({ route, task, cwd, filePaths, imagePaths = [], reasoningEffort = 'max', maxFileChars = 400000, stallTimeoutMs = DEFAULT_STALL_MS, onProgress = null }) {
+export async function callRest({
+  route, task, cwd, filePaths, imagePaths = [], reasoningEffort = 'max', maxFileChars = 400000,
+  fileContextMode = 'auto', tier = 'auto', compressThresholdChars = null, targetFileChars = null,
+  forceTightContext = false, stallTimeoutMs = DEFAULT_STALL_MS, onProgress = null,
+}) {
   const key = process.env[route.apiKeyEnv];
   if (!key) return { ok: false, skipped: true, reason: `Missing env var ${route.apiKeyEnv}` };
   const secrets = key.length >= 8 ? [key] : [];
@@ -181,7 +163,15 @@ export async function callRest({ route, task, cwd, filePaths, imagePaths = [], r
   const mappedEffort = mapReasoningEffort(reasoningEffort, route);
   const { images, notes } = loadImages(imagePaths, cwd);
   const noteText = notes.length ? `\n\n(Uwagi o obrazach: ${notes.join('; ')})` : '';
-  const userText = task + embedFiles(filePaths, cwd, maxFileChars) + noteText;
+  const packed = packRestFiles({
+    filePaths, cwd, maxFileChars, mode: fileContextMode, tier,
+    thresholdChars: compressThresholdChars, targetChars: targetFileChars,
+    forceTight: forceTightContext,
+  });
+  if (packed.stats.savedChars > 0 && typeof onProgress === 'function') {
+    try { onProgress({ type: 'context_pack', ...packed.stats }); } catch { /* ignore */ }
+  }
+  const userText = task + packed.text + noteText;
   const content = images.length
     ? [
       { type: 'text', text: userText },
@@ -350,5 +340,5 @@ export async function callRest({ route, task, cwd, filePaths, imagePaths = [], r
       text: text.trim() + '\n(Trasa REST nie ma sesji: wywołaj ponownie delegate_smart_task z rozszerzonym task_description zawierającym Twoją decyzję.)',
     };
   }
-  return { ok: true, text: text.trim(), usage: normalizedUsage, rateLimitHeaders };
+  return { ok: true, text: text.trim(), usage: normalizedUsage, rateLimitHeaders, contextStats: packed.stats };
 }

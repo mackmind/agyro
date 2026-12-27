@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-export const MCP_PROFILES = ['auto', 'none', 'core', 'lsp', 'rich', 'research', 'creative', 'rust', 'go'];
+export const MCP_PROFILES = ['auto', 'none', 'core', 'lsp', 'rich', 'research', 'creative', 'rust', 'go', 'fast'];
 export const DEFAULT_MCP_CANONICAL_PATH = process.env.AGYRO_MCP_CANONICAL || process.env.SMART_ROUTER_MCP_CANONICAL || path.join(os.homedir(), '.agents', 'mcp.canonical.json');
 export const ROUTER_MCP_NAME = 'agyro';
 export const ROUTER_MCP_NAMES = new Set(['agyro', 'agyro_router', 'agyro_agyro', 'smart-hybrid-router']);
@@ -23,6 +23,19 @@ const CREATIVE_TEXT_RE = new RegExp(
 
 export const CREATIVE_MCP_HINT =
   '\n\n[MCP Creative aktywne: masz podłączone serwery MCP artcraft (18 aplikacji pakietu ArtCraft — zacznij od craft_list_apps -> craft_find_tools -> craft_describe_tool -> craft_call_tool) oraz forma (3D/CAD). Gdy pasują do zadania, użyj ich zamiast instalować ciężkie lokalne biblioteki.]';
+
+export const FAST_MCP_HINT =
+  '\n\n[MCP fast aktywne: przy dużych plikach użyj quick_outline -> read_slices oraz batch_search zamiast czytać całe pliki.]';
+
+function isMcpServerRunnable(server) {
+  const cmd = String(server?.command || '');
+  const firstArg = Array.isArray(server?.args) ? String(server.args[0] || '') : '';
+  const isNode = /(?:^|[\\/])node(?:\.exe)?$/i.test(cmd);
+  if (isNode && path.isAbsolute(firstArg) && /\.(?:m?js|cjs)$/i.test(firstArg)) {
+    return fs.existsSync(firstArg);
+  }
+  return true;
+}
 
 export function needsCreativeMcp({ taskDescription = '', filePaths = [], imagePaths = [] } = {}) {
   if (Array.isArray(imagePaths) && imagePaths.length > 0) return true;
@@ -91,6 +104,8 @@ export function buildMcpServersForProfile(
     taskDescription = '',
     filePaths = [],
     imagePaths = [],
+    hasLargeFiles = false,
+    fileContextMode = 'auto',
     buildAdvancedServers = () => [],
     log = null,
   } = {}
@@ -100,16 +115,26 @@ export function buildMcpServersForProfile(
 
   if (p === 'auto') {
     const base = effectiveTier === 'advanced' ? buildAdvancedServers(memoryMode) : [];
-    if (!needsCreativeMcp({ taskDescription, filePaths, imagePaths })) {
+    const wantCreative = needsCreativeMcp({ taskDescription, filePaths, imagePaths });
+    const wantFast = fileContextMode !== 'off'
+      && hasLargeFiles === true
+      && (effectiveTier === 'advanced' || effectiveTier === 'coder');
+    if (!wantCreative && !wantFast) {
       return dedupeServers(base);
     }
     const canonical = readCanonical(canonicalPath, log);
-    const creative = resolveProfileList(canonical, 'creative', engineName) || [];
-    return dedupeServers([...base, ...creative]);
+    const creative = wantCreative ? (resolveProfileList(canonical, 'creative', engineName) || []) : [];
+    const fast = wantFast
+      ? (resolveProfileList(canonical, 'fast', engineName) || []).filter(isMcpServerRunnable)
+      : [];
+    return dedupeServers([...base, ...creative, ...fast]);
   }
 
   const canonical = readCanonical(canonicalPath, log);
   const resolved = resolveProfileList(canonical, p, engineName);
+  if (p === 'fast') {
+    return dedupeServers((resolved || []).filter(isMcpServerRunnable));
+  }
   if (!resolved) return dedupeServers(buildAdvancedServers(memoryMode));
   return dedupeServers(resolved);
 }

@@ -219,8 +219,21 @@ agyro/
 ```bash
 node router/test/selftest.mjs
 node --test router/test/router-v2.test.mjs
+node --test router/test/pro-capabilities.test.mjs
+node --test router/test/context-pack.test.mjs
 node --test plugins/harness-guardrails/test/safety-guard.test.mjs
 ```
+
+## Context Compression (Zero Dependencies)
+
+`router/context-pack.mjs` compresses context across every escalation route without requiring external binaries such as `lean-ctx`:
+
+- **REST routes (`file_context_mode`: `auto` | `full` | `compact` | `outline` | `off`, default `auto`):** Small payloads under the tier threshold (`routine`: 16k/32k, `coder`: 24k/80k, `multimodal`: 24k/64k, `advanced`: 36k/160k, `reviewer`: verbatim under `maxFileChars`) are sent verbatim. Larger payloads undergo lossless compaction (base64/data-URI collapse, blank-line and minified-line compaction) followed by `@L` structural outlining on the largest files first and fair head+tail capping so no file is silently dropped.
+- **Automatic `context_length` overflow recovery:** When any route in the cascade fails with `limitKind: "context_length"`, subsequent escalated REST routes in `auto` mode tighten the budget (`forceTightContext: true`) instead of repeating the same overflow.
+- **ACP routes (`commandcode`, `opencode`, `vibe`, `perch`, `freebuff`, `dirac`):** Annotates `Relevant files` with line/size metadata and inlines budget-capped `@L` outlines for large files (extra lean `2,500`-char cap for `dirac`, which already has native AST/SQLite indexing). Engines whose shims ignore `mcpServers` (`dirac`, `perch`, `freebuff`) set `"supportsMcp": false`.
+- **Optional `mcp_profile: "fast"`:** Supports fail-open attachment of a lightweight read-only search/outline MCP server (`agy-fast`, when registered in `mcp.canonical.json` and runnable on disk) on `coder`/`advanced` tasks with large files.
+- **Cascade handoff compaction:** `compressHandoffContext()` collapses consecutive duplicate tool calls (`read_file ×5`), caps `git status` to 30 lines, keeps the last 6 attempts, and truncates long per-attempt errors.
+- **Bugbot safety invariant:** Layer 1 (`quality-gate.mjs`) and Layer 2 (`diff-reviewer.mjs`) are never aggressively outlined so full lint/test errors and `-U8` diffs remain intact.
 
 ## Google Antigravity ToS Compliance & Self-Verification
 

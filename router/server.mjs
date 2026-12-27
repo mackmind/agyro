@@ -12,7 +12,8 @@ import { recallSharedMemory, MEMORY_CAPTURE_INSTRUCTIONS, extractMemoryCandidate
 import { runQualityGate, getChangedFiles } from './quality-gate.mjs';
 import { runDiffReview } from './diff-reviewer.mjs';
 import { recordUsageEvent, readUsageSummary, fetchExternalBalances, getCachedExternalBalances, computeExhaustedProviders, formatUsageMarkdown, estimateTokens, getAllCooldowns, clearRouteCooldown, clearAllCooldowns, computeMonthlyBudgetStatus, computeAllMonthlyCosts, computeRouteHealthMap } from './usage-tracker.mjs';
-import { MCP_PROFILES, DEFAULT_MCP_CANONICAL_PATH as MCP_CANONICAL_PATH, CREATIVE_MCP_HINT, buildMcpServersForProfile } from './mcp-profiles.mjs';
+import { MCP_PROFILES, DEFAULT_MCP_CANONICAL_PATH as MCP_CANONICAL_PATH, CREATIVE_MCP_HINT, FAST_MCP_HINT, buildMcpServersForProfile } from './mcp-profiles.mjs';
+import { CONTEXT_MODES, normalizeContextMode, compressHandoffContext, hasLargeContextFiles } from './context-pack.mjs';
 import { computePlanGuardrailsStatus, detectOptionalServices } from './plan-guardrails.mjs';
 import { submitGeminiBatch, getGeminiBatchStatus, createGeminiCache, generateWithGeminiCache, deleteGeminiCache, runGeminiCliReadonly, recordColabCcuUsage } from './gemini-pro-tools.mjs';
 import { buildCapabilitiesReport } from './capabilities.mjs';
@@ -112,7 +113,8 @@ const TOOLS = [
         stall_timeout_ms: { type: 'number', description: 'Limit bezczynności ACP w ms przed automatycznym przełączeniem na kolejną trasę (domyślnie 90000; w trakcie wykonywania narzędzia/skryptu automatycznie wydłużany do min. 300000; 0 = wyłączony).' },
         checkpoint_every_chars: { type: 'number', description: 'Co ile znaków wyjścia zapisywać checkpoint do pliku postępu (domyślnie 2000, 0 = wyłączone).' },
         handoff_retry_limit: { type: 'boolean', description: 'Domyślnie true — po wykryciu rate-limit ponów tę samą trasę raz po krótkiej pauzie, zanim przejdziesz do kolejnej.' },
-        mcp_profile: { type: 'string', enum: MCP_PROFILES, default: 'auto', description: 'Profil serwerów MCP przekazywanych trasom ACP: auto (automatycznie dołącza creative: artcraft+forma przy zadaniach graficznych/medialnych/PDF/biurowych/3D, oraz mnemon na advanced), none (bez MCP), core/lsp/rich/research/creative (z ~/.agents/mcp.canonical.json). Domyślnie auto.' },
+        mcp_profile: { type: 'string', enum: MCP_PROFILES, default: 'auto', description: 'Profil serwerów MCP przekazywanych trasom ACP: auto (automatycznie dołącza creative: artcraft+forma przy zadaniach graficznych/medialnych/PDF/biurowych/3D, mnemon na advanced, oraz fast przy dużych plikach na coder/advanced), none (bez MCP), core/lsp/rich/research/creative/rust/go/fast (z ~/.agents/mcp.canonical.json). Domyślnie auto.' },
+        file_context_mode: { type: 'string', enum: CONTEXT_MODES, default: 'auto', description: 'Kompresja kontekstu plików dla tras REST i ACP: auto (próg wg tieru + outline dużych plików + zawężanie po context_length), full (surowe pliki), compact (kompaktowe białe znaki/base64), outline (sygnatury z @L), off (wyłączona). Domyślnie auto.' },
         pre_snapshot: { type: 'boolean', description: 'Domyślnie true przy allow_edits=true w repo git: 0-tokenowy snapshot refs/ przed edycją ACP (fail-open, bez wpływu na HEAD).' },
       },
     },
@@ -462,15 +464,16 @@ function progressNote(progressPath) {
 }
 
 function handoffNote(handoffContext, progressPath) {
-  if (!handoffContext) return '';
+  const hc = compressHandoffContext(handoffContext, { maxTailChars: HANDOFF_TAIL_CHARS });
+  if (!hc) return '';
   const parts = [
-    `\n\nHANDOFF (poprzednia trasa "${handoffContext.routeId}" zakończyła się: ${handoffContext.reasonType || 'error'}${handoffContext.limitKind ? ' / ' + handoffContext.limitKind : ''}${handoffContext.error ? ' — ' + handoffContext.error : ''}).`,
+    `\n\nHANDOFF (poprzednia trasa "${hc.routeId}" zakończyła się: ${hc.reasonType || 'error'}${hc.limitKind ? ' / ' + hc.limitKind : ''}${hc.error ? ' — ' + hc.error : ''}).`,
     progressPath ? `Kontynuuj na podstawie pliku postępu: ${progressPath}` : '',
-    handoffContext.tools?.length ? `Wykonane narzędzia: ${handoffContext.tools.slice(-40).join(', ')}` : '',
-    handoffContext.gitStatus ? `Zmienione pliki (git status --short):\n${handoffContext.gitStatus}` : '',
-    handoffContext.lastOutput ? `Ostatnie wyjście poprzedniego agenta (koniec, ostatnie ${HANDOFF_TAIL_CHARS} znaków):\n${String(handoffContext.lastOutput).slice(-HANDOFF_TAIL_CHARS)}` : '',
-    handoffContext.attempts?.length > 1
-      ? `Wcześniejsze trasy w tej kaskadzie:\n${handoffContext.attempts.map((a) => `- ${a.routeId} [${a.reasonType}${a.limitKind ? '/' + a.limitKind : ''}]: ${a.error}`).join('\n')}`
+    hc.tools?.length ? `Wykonane narzędzia: ${hc.tools.join(', ')}` : '',
+    hc.gitStatus ? `Zmienione pliki (git status --short):\n${hc.gitStatus}` : '',
+    hc.lastOutput ? `Ostatnie wyjście poprzedniego agenta (koniec, ostatnie ${HANDOFF_TAIL_CHARS} znaków):\n${hc.lastOutput}` : '',
+    hc.attempts?.length > 1
+      ? `Wcześniejsze trasy w tej kaskadzie:\n${hc.attempts.map((a) => `- ${a.routeId} [${a.reasonType}${a.limitKind ? '/' + a.limitKind : ''}]: ${a.error}`).join('\n')}`
       : '',
     'Kontynuuj od miejsca, w którym poprzedni agent zakończył. NIE powtarzaj już ukończonej pracy.',
   ];
@@ -592,6 +595,8 @@ async function delegate(args) {
   const goalTimeoutMs = goalMode ? (args.goal_timeout_ms === 0 ? 0 : (Number(args.goal_timeout_ms) > 0 ? Number(args.goal_timeout_ms) : 1800000)) : null;
   const memoryMode = args.memory_mode || 'read_auto';
   const mcpProfile = MCP_PROFILES.includes(args.mcp_profile) ? args.mcp_profile : 'auto';
+  const fileContextMode = normalizeContextMode(args.file_context_mode || cfg.rest?.defaultFileContextMode, 'auto');
+  const largeFiles = hasLargeContextFiles(filePaths, cwd);
   const bugbotMode = args.bugbot_mode || (allowEdits ? 'auto' : 'off');
   const maxFixRounds = Number.isFinite(Number(args.max_fix_rounds)) ? Math.max(0, Math.min(3, Number(args.max_fix_rounds))) : 2;
 
@@ -643,6 +648,7 @@ async function delegate(args) {
   if (skippedByCooldown.length) attempts.push(`- [cooldown] pominięto: ${skippedByCooldown.join(', ')}`);
   const failedRoutes = []; // cumulative, newest-last: what the next route is told
   const acpBrokenEngines = new Set();
+  let sawContextOverflow = false;
 
   // Fold one failed attempt into the handoff state the next route receives.
   const recordFailure = (route, rType, error, extra = {}) => {
@@ -681,6 +687,7 @@ async function delegate(args) {
         const mcpServers = buildMcpServersForProfile(mcpProfile, {
           memoryMode, effectiveTier, engineName, canonicalPath: MCP_CANONICAL_PATH,
           taskDescription: args.task_description, filePaths, imagePaths,
+          hasLargeFiles: largeFiles, fileContextMode,
           buildAdvancedServers: buildAdvancedMcpServers, log,
         });
         const effectiveMcpServers = engineCfg.supportsMcp === false ? [] : mcpServers;
@@ -689,6 +696,9 @@ async function delegate(args) {
           if (effectiveMcpServers.some((s) => s.name === 'artcraft') && !routeTask.includes(CREATIVE_MCP_HINT)) {
             routeTask += CREATIVE_MCP_HINT;
           }
+          if (effectiveMcpServers.some((s) => s.name === 'fast') && !routeTask.includes(FAST_MCP_HINT)) {
+            routeTask += FAST_MCP_HINT;
+          }
         }
         const effectivePermissionPolicy = resolvePermissionPolicy(cfg, effectiveTier);
         const runOnce = () => runAcp({
@@ -696,10 +706,12 @@ async function delegate(args) {
           allowEdits, allowProtected: args.allow_protected_paths === true, filePaths, imagePaths,
           reasoningEffort: routeEffort, contextWindow: routeContext, stallTimeoutMs,
           extraSecrets: secrets, mcpServers: effectiveMcpServers, permissionPolicy: effectivePermissionPolicy,
-          progressPath,
+          progressPath, fileContextMode, tier: effectiveTier, engineName,
           onProgress: (ev) => {
             if (ev.type === 'tool') appendProgressSafe(progressPath, `  - tool: ${ev.title}`, secrets);
-            else if (ev.type === 'text') appendProgressSafe(progressPath, `  - output: ~${ev.chars} znaków`, secrets);
+            else if (ev.type === 'context_pack') {
+              appendProgressSafe(progressPath, `  - context-pack(${ev.mode}): ${ev.outlinedFiles} large files outlined (${ev.rawChars} -> ${ev.packedChars} chars)`, secrets);
+            } else if (ev.type === 'text') appendProgressSafe(progressPath, `  - output: ~${ev.chars} znaków`, secrets);
             else if (ev.type === 'checkpoint' && checkpointEvery > 0 && ev.chars - checkpointAt >= checkpointEvery) {
               checkpointAt = ev.chars;
               writeCheckpoint(progressPath, secrets, ev);
@@ -768,6 +780,7 @@ async function delegate(args) {
           return text(header(effectiveRoute, attempts, r, progressPath, snapshotRef) + post.text + (r.modelApplied === false ? '\n\n(uwaga: nie potwierdzono przełączenia modelu ACP)' : '') + (routeFamily(route) === 'gemini' && geminiBudgetWarnNote ? `\n\n${geminiBudgetWarnNote}` : ''));
         }
         if (r.fatal) acpBrokenEngines.add(engineName);
+        if (r.limitKind === 'context_length') sawContextOverflow = true;
         const rType = r.reasonType || 'error';
         recordUsageEvent({
           kind: 'delegate', routeId: route.id, engine: engineName, model: route.model, tier: effectiveTier,
@@ -802,8 +815,14 @@ async function delegate(args) {
         const runRestOnce = () => callRest({
           route: effectiveRoute, task: routeTask, cwd, filePaths, imagePaths,
           reasoningEffort: routeEffort, maxFileChars, stallTimeoutMs,
+          fileContextMode, tier: effectiveTier,
+          compressThresholdChars: cfg.rest?.compressThresholdChars ?? null,
+          targetFileChars: cfg.rest?.targetFileChars ?? null,
+          forceTightContext: sawContextOverflow && fileContextMode === 'auto',
           onProgress: (ev) => {
-            if (ev.type === 'text' && checkpointEvery > 0 && ev.chars - checkpointAt >= checkpointEvery) {
+            if (ev.type === 'context_pack') {
+              appendProgressSafe(progressPath, `  - context-pack(${ev.effectiveMode}${ev.forceTight ? '/tight' : ''}): ${ev.rawChars} -> ${ev.packedChars} chars (-${ev.savedPct}%, outline=${ev.filesOutlined})`, secrets);
+            } else if (ev.type === 'text' && checkpointEvery > 0 && ev.chars - checkpointAt >= checkpointEvery) {
               checkpointAt = ev.chars;
               appendProgressSafe(progressPath, `  - stream: ~${ev.chars} znaków`, secrets);
             } else if (ev.type === 'checkpoint') {
@@ -859,6 +878,7 @@ async function delegate(args) {
           });
           return text(header(effectiveRoute, attempts, {}, progressPath, snapshotRef) + post.text + (routeFamily(route) === 'gemini' && geminiBudgetWarnNote ? `\n\n${geminiBudgetWarnNote}` : ''));
         }
+        if (r.limitKind === 'context_length') sawContextOverflow = true;
         const rType = r.reasonType || (r.skipped ? 'skipped' : 'error');
         if (!r.skipped) {
           recordUsageEvent({
