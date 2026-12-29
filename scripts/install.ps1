@@ -18,7 +18,7 @@ Usage:
 
 Options:
   -InstallDir <path>   Target router directory (default: ~/.gemini/antigravity/mcp-servers/agyro)
-  -WithPlugins         Also install plugins/harness-guardrails and plugins/freebuff-bridge into ~/.gemini/config/plugins/
+  -WithPlugins         Also install plugins/agyro, plugins/harness-guardrails, and plugins/freebuff-bridge into ~/.gemini/config/plugins/
   -MergeMcp            Back up ~/.gemini/config/mcp_config.json (.bak) and merge the agyro MCP entry
   -Help                Show this help message
 

@@ -17,26 +17,6 @@
 - **Deterministic `harness-guardrails`:** A `PreToolUse` safety hook enforcing read-only path protection via `SAFETY_READONLY_DIRS`, secret-file guards, destructive-command checks, and ToS boundaries. Zero `auto_approve` bypasses and zero `mcp(*)` bypass rules.
 - **Zero-token Git shadow-ref snapshots:** `tools/git-snapshots/` checkpoints the working tree under `refs/agy-checkpoints/*` without spending LLM tokens.
 - **Secret-free `env-http-bridge`:** Local stdio <-> Streamable HTTP MCP bridge that injects auth headers and query params at runtime from environment variables only. No raw credentials ever live in config files.
-- **v3.2 Reliability, SOTA & Antigravity Mode Integration:**
-  - **Bugfix hardening (`K-1`..`K-7`):** fixed `worktree-manager` <-> `server.mjs` contract (including untracked files in worktree diffs, serialized per-repo `git apply` mutex, and clean removal), tier-bucket-preserving EWMA/bandit ranking, full `task-classifier` inputs (`cwd`, `allowEdits`, `goalMode`), untracked file scanning in snapshot-scoped Bugbot W1/W2, `stdin.pipe` EOF propagation across ACP shims, `capabilities.mjs` preflight parity, `HALF_OPEN` probe locking (`acquireProbe`/`releaseProbe`), sequential W2 caching, and `asyncTasks` TTL cleanup.
-  - **Performance & multi-agent concurrency (`O-1`..`O-6`):** in-task ACP session reuse across Bugbot W1/W2 auto-fix (`keepAlive`), async parallel `runQualityGateAsync`, `mtime`-cached `loadConfig` + stale-while-revalidate balance lookups, lean `structuredContent` (Context Diet), task-kind/off-peak-aware EWMA, and cross-process engine slot leasing (`engine-lease.mjs`, `PERCH_SKIP_GLOBAL_SETTINGS=1`).
-  - **Fast-Apply REST patch engine (`patch-applier.mjs`, `rest_apply_edits: true`):** 3-tier `SEARCH/REPLACE` patching with strict `cwd` containment, `safety-rules.mjs` checks, and Bugbot W1+W2 verification on fast REST routes.
-  - **Best-of-N Worktree Tournament (`tournament-runner.mjs`, `mode: "tournament"`):** runs distinct model families concurrently in isolated worktrees, gates each with Layer 1 + optional allowlisted `verify_command`, and picks the winner via a cross-family pairwise judge.
-  - **1-hop symbol graph & symbol-anchored slicing (`symbol-graph.mjs`, `context-pack.mjs`):** compacts neighboring local import signatures (`<= 4 KB`) and keeps `±40` lines around query identifiers when trimming large files.
-  - **Contextual Thompson Sampling Bandit (`bandit-router.mjs`):** discounted Beta-Bernoulli contextual routing (`routing.strategy: "bandit" | "adaptive" | "static"`) preventing route starvation.
-  - **Safe allowlisted `verify-runner.mjs`:** executes approved test/lint commands (`node --test`, `pytest`, `cargo test`, `go test`, `dotnet test`) with `shell: false` inside the Layer 1 auto-fix loop.
-  - **Adversarial Red-Team review (`review_mode: "adversarial"`):** runs 2 distinct non-author model families in parallel to challenge diffs for `/boost` and `/teamwork`.
-  - **Bi-temporal memory hygiene (`memory-bridge.mjs`):** tags saved insights with `<repo>@<sha>` + `files:` metadata and flags missing referenced paths as `[verify-if-current]`.
-  - **Built-in Antigravity mode integrations (`SOTA-6` + `skills/agyro-workflows/`):** MCP `annotations`, `outputSchema`, `resources/subscribe`, `response_format: "json"`, `isolation: "worktree_patch"`, `caller_tag`, `compact_board_card` for Swarm Board (`Alt+S`), and fast zero-network `hooks/agyro-status-hook.mjs`.
-- **v3.0 Reliability & SOTA Upgrades:**
-  - **3-state Circuit Breaker & shared provider pools (`circuit-breaker.mjs`):** `CLOSED`/`OPEN`/`HALF_OPEN` per route and shared free pool (`pool:opencode-free`, `pool:openrouter-free`), with legacy `cooldowns.json` auto-migration.
-  - **Adaptive EWMA routing (`routing.strategy = "adaptive"`):** ranks routes with `>= 5` samples by recency-weighted OK rate, latency, and W1 pass rate while preserving static order below threshold.
-  - **Deterministic zero-LLM task classifier (`task-classifier.mjs`):** picks optimal tier when `tier === "auto"` in `< 1 ms`.
-  - **Isolated git worktrees (`worktree-manager.mjs`):** opt-in `isolation: "worktree"` and `rollback_on_fail: true` for ACP edits.
-  - **Snapshot-scoped Bugbot W1+W2:** diffs and lints only the task's delta against the pre-edit snapshot ref.
-  - **MCP async tasks, progress & cancellation:** `async: true`, `get_task_status`, `cancel_task`, `notifications/progress`, and real `notifications/cancelled` abort propagation.
-  - **Optional OTel GenAI tracing (`otel-exporter.mjs`):** strictly opt-in via `AGYRO_OTLP_ENDPOINT` (default off, zero secrets/prompt bodies).
-  - **SiliconFlow `410 -> 402` smart probe:** detects insufficient credits via a minimal chat probe when deprecated `/v1/user/info` returns HTTP 410.
 
 ## Architecture
 
@@ -150,16 +130,39 @@ flowchart LR
   - **Windows (PowerShell):** `scripts/install.ps1` (`-InstallDir`, `-WithPlugins`, `-MergeMcp`)
   - **macOS / Linux (Bash):** `scripts/install.sh` (`--install-dir`, `--with-plugins`, `--merge-mcp`)
 - **In-panel API Keys menu:** Open the `agyro` MCP App panel in Antigravity and use the **API Keys** menu for one-click links to every provider's key portal.
-- **Pre-packaged archives:** Download tagged releases from **[GitHub Releases (`v2.4.1`)](https://github.com/mackmind/agyro/releases/tag/v2.4.1)**.
+- **Native Antigravity plugin:** `plugins/agyro/` provides `plugin.json`, a user-facing start page, and an example MCP config; install it with `-WithPlugins` / `--with-plugins` (the installer generates `plugins/agyro/mcp_config.json` automatically).
+- **Pre-packaged archives:** Download tagged releases from **[GitHub Releases (`v3.2.0`)](https://github.com/mackmind/agyro/releases/tag/v3.2.0)**.
 
-## What's New in v2.4
+## What's New in v3.2
+
+### v3.2.0
+
+- **Bugfix hardening (`K-1`..`K-7`):** fixed `worktree-manager` <-> `server.mjs` contract (including untracked files in worktree diffs, serialized per-repo `git apply` mutex, and clean removal), tier-bucket-preserving EWMA/bandit ranking, full `task-classifier` inputs (`cwd`, `allowEdits`, `goalMode`), untracked file scanning in snapshot-scoped Bugbot W1/W2, `stdin.pipe` EOF propagation across ACP shims, `capabilities.mjs` preflight parity, `HALF_OPEN` probe locking (`acquireProbe`/`releaseProbe`), sequential W2 caching, and `asyncTasks` TTL cleanup.
+- **Performance & multi-agent concurrency (`O-1`..`O-6`):** in-task ACP session reuse across Bugbot W1/W2 auto-fix (`keepAlive`), async parallel `runQualityGateAsync`, `mtime`-cached `loadConfig` + stale-while-revalidate balance lookups, lean `structuredContent` (Context Diet), task-kind/off-peak-aware EWMA, and cross-process engine slot leasing (`engine-lease.mjs`, `PERCH_SKIP_GLOBAL_SETTINGS=1`).
+- **Fast-Apply REST patch engine (`patch-applier.mjs`, `rest_apply_edits: true`):** 3-tier `SEARCH/REPLACE` patching with strict `cwd` containment, `safety-rules.mjs` checks, and Bugbot W1+W2 verification on fast REST routes.
+- **Best-of-N Worktree Tournament (`tournament-runner.mjs`, `mode: "tournament"`):** runs distinct model families concurrently in isolated worktrees, gates each with Layer 1 + optional allowlisted `verify_command`, and picks the winner via a cross-family pairwise judge.
+- **1-hop symbol graph & symbol-anchored slicing (`symbol-graph.mjs`, `context-pack.mjs`):** compacts neighboring local import signatures (`<= 4 KB`) and keeps `±40` lines around query identifiers when trimming large files.
+- **Contextual Thompson Sampling Bandit (`bandit-router.mjs`):** discounted Beta-Bernoulli contextual routing (`routing.strategy: "bandit" | "adaptive" | "static"`) preventing route starvation.
+- **Safe allowlisted `verify-runner.mjs`:** executes approved test/lint commands (`node --test`, `pytest`, `cargo test`, `go test`, `dotnet test`) with `shell: false` inside the Layer 1 auto-fix loop.
+- **Adversarial Red-Team review (`review_mode: "adversarial"`):** runs 2 distinct non-author model families in parallel to challenge diffs for `/boost` and `/teamwork`.
+- **Bi-temporal memory hygiene (`memory-bridge.mjs`):** tags saved insights with `<repo>@<sha>` + `files:` metadata and flags missing referenced paths as `[verify-if-current]`.
+- **Built-in Antigravity mode integrations (`SOTA-6` + `skills/agyro-workflows/`):** MCP `annotations`, `outputSchema`, `resources/subscribe`, `response_format: "json"`, `isolation: "worktree_patch"`, `caller_tag`, `compact_board_card` for Swarm Board (`Alt+S`), and fast zero-network `hooks/agyro-status-hook.mjs`.
+
+### v3.0
+
+- **3-state Circuit Breaker & shared provider pools (`circuit-breaker.mjs`):** `CLOSED`/`OPEN`/`HALF_OPEN` per route and shared free pool (`pool:opencode-free`, `pool:openrouter-free`), with legacy `cooldowns.json` auto-migration.
+- **Adaptive EWMA routing (`routing.strategy = "adaptive"`):** ranks routes with `>= 5` samples by recency-weighted OK rate, latency, and W1 pass rate while preserving static order below threshold.
+- **Deterministic zero-LLM task classifier (`task-classifier.mjs`):** picks optimal tier when `tier === "auto"` in `< 1 ms`.
+- **Isolated git worktrees (`worktree-manager.mjs`):** opt-in `isolation: "worktree"` and `rollback_on_fail: true` for ACP edits.
+- **Snapshot-scoped Bugbot W1+W2:** diffs and lints only the task's delta against the pre-edit snapshot ref.
+- **MCP async tasks, progress & cancellation:** `async: true`, `get_task_status`, `cancel_task`, `notifications/progress`, and real `notifications/cancelled` abort propagation.
+- **Optional OTel GenAI tracing (`otel-exporter.mjs`):** strictly opt-in via `AGYRO_OTLP_ENDPOINT` (default off, zero secrets/prompt bodies).
+- **SiliconFlow `410 -> 402` smart probe:** detects insufficient credits via a minimal chat probe when deprecated `/v1/user/info` returns HTTP 410.
+
+### v2.4.1
 
 - **Proactive limits (v2.4.1):** HTTP `200` `remaining=0` proactive cooldowns, non-blocking pre-flight balance gating (DeepSeek / SiliconFlow / OpenRouter), OpenRouter `:free` rolling RPM/RPD guardrail (`20 RPM`, `50 RPD` auto-raised to `1000 RPD` at `$10+` credits), and clean SiliconFlow `HTTP 410` deprecation reporting.
-
-- **Self-describing capabilities (`get_router_capabilities` + `agyro://capabilities`):** Returns live route health, active cooldowns, `planLimits` headroom, and task-to-route recommendations (`proMode`: `active` / `partial` / `standalone`).
-- **Health-aware pre-flight routing:** Skips unset REST keys and unavailable ACP engines, and automatically demotes routes with `3+` consecutive failures or `< 25%` 24h OK rate (`>= 4` calls).
-- **Optional Google AI Pro lanes & hard guardrails (`plan-guardrails.mjs`, `gemini-pro-tools.mjs`):** Adds `$10/mo` Google credits cap (including 50%-discounted Gemini Batch and `<= 2h` Context Caching), `1200/24h` unmodified read-only Gemini CLI cap, and `180/mo` Colab Pro CCU ledger accounting while remaining 100% standalone-capable.
-- **Visual comparison & provider branding:** Adds `assets/benefits-chart.svg` and 14 provider/harness logos under `assets/logos/`.
+- **v2.4 foundations:** self-describing capabilities (`get_router_capabilities` + `agyro://capabilities`), health-aware pre-flight routing, optional Google AI Pro lanes with hard guardrails (`plan-guardrails.mjs`, `gemini-pro-tools.mjs`), and visual comparison/provider branding (`assets/benefits-chart.svg`, 14 logos).
 
 ## What's Inside
 
@@ -186,21 +189,34 @@ agyro/
 │   ├── quality-gate.mjs         # Standalone Layer 1 deterministic quality gate
 │   ├── memory-bridge.mjs        # Standalone gated mnemon memory recall/capture
 │   ├── redact.mjs               # Secret redaction helper
+│   ├── bandit-router.mjs        # Contextual Thompson Sampling bandit routing
+│   ├── circuit-breaker.mjs      # 3-state circuit breakers & shared provider pools
+│   ├── context-pack.mjs         # Zero-dependency context compression & handoff compaction
+│   ├── engine-lease.mjs         # Cross-process engine slot leasing
+│   ├── otel-exporter.mjs        # Optional opt-in OpenTelemetry GenAI tracing
+│   ├── patch-applier.mjs        # Fast-Apply REST SEARCH/REPLACE patching
+│   ├── response-cache.mjs       # Cached response & balance lookups
+│   ├── symbol-graph.mjs         # 1-hop symbol graph & symbol-anchored slicing
+│   ├── task-classifier.mjs      # Deterministic zero-LLM task classifier
+│   ├── tournament-runner.mjs    # Best-of-N worktree tournaments
+│   ├── verify-runner.mjs        # Allowlisted safe verify command runner
+│   ├── worktree-manager.mjs     # Isolated git worktrees & rollback safety
 │   ├── *-acp-shim.mjs           # Thin ACP shims for Dirac, Freebuff, OpenCode, Vibe
 │   ├── models.example.json      # Sanitized example configuration (37 routes, 7 tiers)
 │   ├── app.html & ui/           # Interactive bilingual MCP App UI panel (ui/src/i18n.js: EN / PL)
-│   └── test/                    # Self-tests, v2 regression suite, Pro capabilities tests, Bugbot eval harness
+│   └── test/                    # Self-tests, v2/v3/v3.2 suites, circuit breaker, context pack, Pro capabilities, Bugbot eval harness
 ├── plugins/
+│   ├── agyro/                   # Native Antigravity plugin: plugin.json, README.md, mcp_config.example.json, assets/logo.svg
 │   ├── harness-guardrails/      # Deterministic PreToolUse safety hook + specialist subagents
 │   └── freebuff-bridge/         # One-way Freebuff delegation rules & skill
 ├── tools/
 │   ├── env-http-bridge/         # Secret-free stdio <-> Streamable HTTP MCP bridge
 │   ├── git-snapshots/           # Zero-token Git shadow-ref snapshots (refs/agy-checkpoints/*)
 │   └── common-layer/            # Shared safety-rules, quality-gate, memory-bridge, redact, sync scripts
-├── hooks/                       # Portable SessionStart/PreInvocation hooks (mnemon, ard)
+├── hooks/                       # Portable SessionStart/PreInvocation hooks (agyro-status-hook.mjs, mnemon, ard)
 ├── agents/                      # Read-only reconnaissance subagent (fast-scout.md)
 ├── configs/                     # Example mcp_config.json, AGENTS.md, Serena read-only LSP, capability-router
-└── skills/                      # Core skills (quality-gate, shared-memory)
+└── skills/                      # Core skills (agyro-workflows, quality-gate, shared-memory)
 ```
 
 ## Quick Setup & Environment Variables
@@ -222,6 +238,9 @@ agyro/
 | `AGY_LOCALE` | Optional locale override for MCP App UI auto-detection (`en`, `pl`; falls back to `LC_ALL`, `LANG`, then system locale) |
 | `SMART_ROUTER_AGENTS_DIR` | Optional override for shared `~/.agents` directory |
 | `SMART_ROUTER_CONFIG` | Optional override path to `models.json` |
+| `AGYRO_CONFIG` | Optional override path to `models.json` (plugin entry; falls back to `SMART_ROUTER_CONFIG`) |
+| `AGYRO_AGENTS_DIR` | Optional override for shared `~/.agents` directory (falls back to `SMART_ROUTER_AGENTS_DIR`) |
+| `AGYRO_OTLP_ENDPOINT` | Optional opt-in OTLP endpoint for OpenTelemetry GenAI tracing (disabled by default) |
 | `MCP_TARGET_URL` | Upstream Streamable HTTP MCP endpoint (`env-http-bridge`) |
 | `MCP_QUERY_TOKEN_PARAM` | Query parameter name for token injection (optional) |
 | `MCP_QUERY_TOKEN_ENV` | Environment variable holding the query token value (optional) |
@@ -232,7 +251,7 @@ agyro/
 | `MNEMON_BIN` | Optional executable path override for `mnemon` |
 
 3. **Register in Antigravity:** Use `-MergeMcp` / `--merge-mcp` in the installer, or merge `configs/mcp_config.example.json` into `~/.gemini/config/mcp_config.json` and `hooks/hooks.example.json` into `~/.gemini/config/hooks.json`, replacing `<home>` with your user home directory.
-4. **Optional plugins:** Pass `-WithPlugins` / `--with-plugins` to the installer, or copy `plugins/harness-guardrails` and/or `plugins/freebuff-bridge` into `~/.gemini/config/plugins/`.
+4. **Optional plugins:** Pass `-WithPlugins` / `--with-plugins` to the installer, or copy `plugins/agyro`, `plugins/harness-guardrails`, and/or `plugins/freebuff-bridge` into `~/.gemini/config/plugins/`.
 
 ## Verification & Tests
 
@@ -241,6 +260,9 @@ node router/test/selftest.mjs
 node --test router/test/router-v2.test.mjs
 node --test router/test/pro-capabilities.test.mjs
 node --test router/test/context-pack.test.mjs
+node --test router/test/circuit-breaker.test.mjs
+node --test router/test/v3-sota.test.mjs
+node --test router/test/v32-sota.test.mjs
 node --test plugins/harness-guardrails/test/safety-guard.test.mjs
 ```
 

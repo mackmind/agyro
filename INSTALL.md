@@ -19,7 +19,7 @@ This guide walks you through installing **agyro** cleanly for Google Antigravity
 
 ## Option A: Quick Install (Recommended)
 
-Download the latest release archive from **[GitHub Releases (`v2.3.0`)](https://github.com/mackmind/agyro/releases/tag/v2.3.0)** or clone the repository:
+Download the latest release archive from **[GitHub Releases (`v3.2.0`)](https://github.com/mackmind/agyro/releases/tag/v3.2.0)** or clone the repository:
 
 ```bash
 git clone https://github.com/mackmind/agyro.git
@@ -53,7 +53,7 @@ chmod +x ./scripts/install.sh
 | PowerShell Flag | Bash Flag | Behavior |
 |-----------------|-----------|----------|
 | `-InstallDir <path>` | `--install-dir <path>` | Override target router directory (default: `~/.gemini/antigravity/mcp-servers/agyro`). |
-| `-WithPlugins` | `--with-plugins` | Copy `plugins/harness-guardrails` and `plugins/freebuff-bridge` into `~/.gemini/config/plugins/`. Never edits `~/.gemini/config/config.json`. |
+| `-WithPlugins` | `--with-plugins` | Copy `plugins/agyro`, `plugins/harness-guardrails`, and `plugins/freebuff-bridge` into `~/.gemini/config/plugins/` and generate `plugins/agyro/mcp_config.json` automatically. Never edits `~/.gemini/config/config.json`. |
 | `-MergeMcp` | `--merge-mcp` | Back up `~/.gemini/config/mcp_config.json` to `mcp_config.json.bak` and merge the `agyro` server entry using `node`. |
 | `-Help` | `-h`, `--help` | Print usage and safety guarantees. |
 
@@ -82,7 +82,7 @@ If you prefer to copy files yourself:
       ~/.gemini/antigravity/mcp-servers/agyro/models.json
    ```
 4. **Optional plugins:**
-   Copy `plugins/harness-guardrails` and `plugins/freebuff-bridge` into `~/.gemini/config/plugins/`.
+   Copy `plugins/agyro`, `plugins/harness-guardrails`, and `plugins/freebuff-bridge` into `~/.gemini/config/plugins/`. The installer (`-WithPlugins` / `--with-plugins`) copies all three and generates `plugins/agyro/mcp_config.json` automatically with resolved paths.
    *(Do not edit `~/.gemini/config/config.json` unless you intentionally enable/disable a parked plugin.)*
 
 ---
@@ -150,15 +150,20 @@ If you ran the installer with `-MergeMcp` / `--merge-mcp`, this step is already 
 
 ## Verification & Opening the Panel
 
-From the cloned repository root, run all three local verification suites:
+From the cloned repository root, run all eight local verification suites:
 
 ```bash
 node router/test/selftest.mjs
 node --test router/test/router-v2.test.mjs
+node --test router/test/pro-capabilities.test.mjs
+node --test router/test/context-pack.test.mjs
+node --test router/test/circuit-breaker.test.mjs
+node --test router/test/v3-sota.test.mjs
+node --test router/test/v32-sota.test.mjs
 node --test plugins/harness-guardrails/test/safety-guard.test.mjs
 ```
 
-All three suites run offline with zero real credentials and verify cascade logic, environment sanitization (`ANTIGRAVITY_CSRF_TOKEN` / `GOOGLE_*` stripping), secret redaction, and `harness-guardrails` deny rules.
+All eight suites run offline with zero real credentials and verify cascade logic, circuit breakers, context compression, v3/v3.2 SOTA routing, environment sanitization (`ANTIGRAVITY_CSRF_TOKEN` / `GOOGLE_*` stripping), secret redaction, and `harness-guardrails` deny rules.
 
 Once verified:
 1. Reload or restart **Google Antigravity**.

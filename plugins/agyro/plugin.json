@@ -1,8 +1,8 @@
 {
   "name": "agyro",
   "displayName": "agyro",
-  "version": "2.4.1",
-  "description": "Drive a multi-provider agent team directly from Antigravity, making the best use of your Gemini Plan while ensuring full ToS compliance.",
+  "version": "3.2.0",
+  "description": "ToS-compliant multi-provider MCP model router for Antigravity with adaptive/bandit routing, 3-state circuit breakers, Fast-Apply REST patches, Best-of-N worktree tournaments, and 3-layer Bugbot verification.",
   "logo": "assets/logo.svg",
   "author": {
     "name": "mackmind",
@@ -11,8 +11,8 @@
   "homepage": "https://github.com/mackmind/agyro",
   "repository": "https://github.com/mackmind/agyro",
   "suggestedPrompts": [
-    "Check agyro capabilities and live plan headroom before delegating",
-    "Open the agyro router panel to inspect active routes and limits",
-    "Delegate a multi-file refactor using the optimal healthy coder route"
+    "Check live agyro capabilities and plan headroom before delegating",
+    "Open the agyro router panel to inspect active routes, circuit breakers, and limits",
+    "Delegate coding, review, or Best-of-N tournament tasks using the optimal healthy route"
   ]
 }
