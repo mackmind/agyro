@@ -13,10 +13,13 @@ if (!fs.existsSync(bin)) {
 }
 
 const child = spawn(bin, process.argv.slice(2), {
-  stdio: 'inherit',
+  stdio: ['pipe', 'inherit', 'inherit'],
   windowsHide: true,
   env: process.env,
 });
+
+child.stdin?.on('error', () => { /* ignore EPIPE on shutdown */ });
+process.stdin.pipe(child.stdin);
 
 let exiting = false;
 const forward = (sig) => {

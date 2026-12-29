@@ -92,6 +92,28 @@ function parseRecallOutput(stdout) {
   }
 }
 
+function findMissingReferencedFiles(text, cwd) {
+  if (!cwd) return [];
+  const missing = [];
+  const seen = new Set();
+  const addIfMissing = (rel) => {
+    const clean = String(rel || '').replace(/\\/g, '/').replace(/^[./]+/, '').trim();
+    if (!clean || !clean.includes('/') || seen.has(clean)) return;
+    seen.add(clean);
+    if (!fs.existsSync(path.join(cwd, clean))) missing.push(clean);
+  };
+  const filesTag = String(text || '').match(/\bfiles:([^\s)]+)/i);
+  if (filesTag) {
+    for (const p of filesTag[1].split(',')) addIfMissing(p);
+  }
+  const pathRe = /\b[\w.-]+\/[\w./-]+\.(?:mjs|js|ts|tsx|py|rs|go|gd|cs|json)\b/g;
+  for (const m of String(text || '').matchAll(pathRe)) {
+    addIfMissing(m[0]);
+    if (missing.length >= 2) break;
+  }
+  return missing;
+}
+
 export async function recallSharedMemory({
   cwd = process.cwd(),
   taskDescription = '',
@@ -113,7 +135,9 @@ export async function recallSharedMemory({
   for (const item of items) {
     const compact = item.content.replace(/\s+/g, ' ').trim();
     const snippet = compact.length > 320 ? compact.slice(0, 317) + '…' : compact;
-    const line = `- [${item.category}] ${snippet}\n`;
+    const missing = findMissingReferencedFiles(compact, cwd);
+    const staleTag = missing.length ? ` [verify-if-current: missing ${missing[0]}]` : '';
+    const line = `- [${item.category}] ${snippet}${staleTag}\n`;
     if (used + line.length > maxChars) break;
     lines.push(line);
     used += line.length;
@@ -220,18 +244,34 @@ export async function dedupCandidates(candidates, { mnemonBin = null, threshold 
   return { accepted, dropped };
 }
 
+async function shortGitSha(cwd) {
+  if (!cwd || !fs.existsSync(path.join(cwd, '.git'))) return '';
+  try {
+    const { stdout } = await execFileAsync('git', ['rev-parse', '--short', 'HEAD'], {
+      cwd, windowsHide: true, encoding: 'utf8', timeout: 2500,
+    });
+    return String(stdout || '').trim().slice(0, 12);
+  } catch { return ''; }
+}
+
 export async function rememberApprovedCandidates(candidates, {
   cwd = process.cwd(),
   secretValues = [],
   mnemonBin = null,
   dryRun = false,
   tag = 'router-auto',
+  changedFiles = [],
 } = {}) {
   const saved = [];
   const failed = [];
   if (!Array.isArray(candidates) || !candidates.length) return { saved, failed };
   const repo = cwd ? path.basename(path.resolve(cwd)) : 'repo';
   const cleanTag = String(tag || 'router-auto').replace(/[^a-z0-9_-]/gi, '') || 'router-auto';
+  const sha = await shortGitSha(cwd);
+  const filesMeta = Array.isArray(changedFiles) && changedFiles.length
+    ? ` files:${changedFiles.slice(0, 4).map((f) => String(f).replace(/\\/g, '/')).join(',')}`
+    : '';
+  const scopeMeta = `${repo}${sha ? `@${sha}` : ''}${filesMeta}`;
 
   for (const raw of candidates) {
     const clean = redactSecrets(String(raw || '').trim(), secretValues);
@@ -239,7 +279,7 @@ export async function rememberApprovedCandidates(candidates, {
       failed.push({ text: raw, error: 'rejected by secret redaction' });
       continue;
     }
-    const content = `[${cleanTag}] (${repo}) ${clean}`;
+    const content = `[${cleanTag}] (${scopeMeta}) ${clean}`;
     if (dryRun) {
       saved.push(content);
       continue;

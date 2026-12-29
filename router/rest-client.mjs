@@ -185,7 +185,7 @@ export async function callRest({
   const packed = packRestFiles({
     filePaths, cwd, maxFileChars, mode: fileContextMode, tier,
     thresholdChars: compressThresholdChars, targetChars: targetFileChars,
-    forceTight: forceTightContext,
+    forceTight: forceTightContext, taskQuery: task,
   });
   if (packed.stats.savedChars > 0 && typeof onProgress === 'function') {
     try { onProgress({ type: 'context_pack', ...packed.stats }); } catch { /* ignore */ }

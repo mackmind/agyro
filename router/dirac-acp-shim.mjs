@@ -237,10 +237,13 @@ const closeAdapter = () => {
 // payloads into agent_message_chunk when dirac runs in read-only 'plan' mode without
 // emitting plain text), inherited stdin/stderr, and windowsHide.
 const child = spawn(process.execPath, diracArgs, {
-  stdio: ['inherit', 'pipe', 'inherit'],
+  stdio: ['pipe', 'pipe', 'inherit'],
   windowsHide: true,
   env: diracEnv,
 });
+
+child.stdin?.on('error', () => { /* ignore EPIPE on shutdown */ });
+process.stdin.pipe(child.stdin);
 
 function extractProposedPlanText(u) {
   const isPlanTool = /proposed\s*plan/i.test(String(u?.title || ''))

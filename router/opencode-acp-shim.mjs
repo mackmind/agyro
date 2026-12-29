@@ -17,10 +17,13 @@ const extraArgs = process.argv.slice(2);
 const args = extraArgs.length ? extraArgs : ['acp'];
 
 const child = spawn(bin, args, {
-  stdio: 'inherit',
+  stdio: ['pipe', 'inherit', 'inherit'],
   windowsHide: true,
   env: process.env,
 });
+
+child.stdin?.on('error', () => { /* ignore EPIPE on shutdown */ });
+process.stdin.pipe(child.stdin);
 
 let exiting = false;
 const forward = (sig) => {

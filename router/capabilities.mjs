@@ -28,6 +28,10 @@ export function buildCapabilitiesReport(cfg, {
   healthStats = {},
   optionalServices = null,
   externalBalances = null,
+  circuitBreakerSnapshot = null,
+  adaptiveScores = null,
+  activeLocks = null,
+  routingStrategy = null,
   now = Date.now(),
 } = {}) {
   const services = optionalServices && typeof optionalServices === 'object'
@@ -146,6 +150,12 @@ export function buildCapabilitiesReport(cfg, {
         cooldowns: cooldownObj,
         enginesAvailable: enginesObj,
         exhaustedProviders: exhaustedObj,
+        checkKeys: true,
+        allowEdits: tier !== 'reviewer',
+        circuitBreakerSnapshot,
+        adaptiveScores,
+        activeLocks,
+        routingStrategy: routingStrategy || cfg?.routing?.strategy || 'adaptive',
       }) || [];
     } catch {
       return [];
@@ -348,7 +358,7 @@ export function buildCapabilitiesReport(cfg, {
   md.push('## Pro capabilities');
   for (const [name, cap] of Object.entries(proCapabilities)) {
     if (name === 'jules') {
-      md.push(`- **jules**: deprecated — ${cap.note}`);
+      md.push(`- **jules**: ${cap.status} — ${cap.note}`);
       continue;
     }
     md.push(`- **${name}**: ${cap.status} (${cap.available ? 'available' : 'unavailable'}) — ${cap.tool}`);

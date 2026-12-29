@@ -151,6 +151,18 @@ export function createCircuitBreakerStore({ filePath = null, cooldownsFallbackPa
     return true;
   }
 
+  function releaseProbe(routeOrId, { poolId = null } = {}) {
+    const routeKey = `route:${typeof routeOrId === 'string' ? routeOrId : routeOrId?.id}`;
+    const effPool = poolId || (typeof routeOrId === 'object' ? poolIdForRoute(routeOrId) : null);
+    const poolKey = effPool ? `pool:${effPool.replace(/^pool:/, '')}` : null;
+    const r = entries.get(routeKey);
+    if (r && r.probeInFlight) { r.probeInFlight = false; entries.set(routeKey, r); }
+    if (poolKey) {
+      const p = entries.get(poolKey);
+      if (p && p.probeInFlight) { p.probeInFlight = false; entries.set(poolKey, p); }
+    }
+  }
+
   function openKey(key, kind, reason, baseOpenMs, now) {
     const prev = entries.get(key) || { failures: 0, openCount: 0 };
     const openCount = (prev.openCount || 0) + 1;
@@ -241,5 +253,5 @@ export function createCircuitBreakerStore({ filePath = null, cooldownsFallbackPa
   }
 
   if (filePath) load(filePath);
-  return { load, persist, getEntry, canExecute, acquireProbe, recordSuccess, recordFailure, snapshot, clear };
+  return { load, persist, getEntry, canExecute, acquireProbe, releaseProbe, recordSuccess, recordFailure, snapshot, clear };
 }

@@ -23,8 +23,20 @@ const BUGBOT_SYSTEM_RULES = [
   '- If there are NO real issues, reply with exactly: `NO_ISSUES`.',
 ].join('\n');
 
-export function buildReviewPrompt({ diff, intent = '', memoryCandidates = [] }) {
-  const parts = [BUGBOT_SYSTEM_RULES];
+const ADVERSARIAL_SYSTEM_RULES = [
+  'You are an adversarial Red-Team Challenger (Bugbot Layer 2 Adversarial Mode).',
+  'Your job is to BREAK the diff — do not summarize or praise it.',
+  'Construct concrete counterexamples, race/interleaving scenarios, boundary inputs, error-path leaks, or violated invariants visible in the diff.',
+  'RULES:',
+  '- Do NOT comment on formatting, naming nitpicks, or lint style.',
+  '- NEVER guess or invent code outside the diff. Mark unseen assumptions [Needs context].',
+  '- Group findings strictly under headings: `## Blocking`, `## Should-fix`, `## Nit` (omit empty sections).',
+  '- Format each finding as: `- \`file:line\` — attack/counterexample -> invariant broken -> concrete fix`.',
+  '- Only if the diff truly withstands adversarial scrutiny, reply with exactly: `NO_ISSUES`.',
+].join('\n');
+
+export function buildReviewPrompt({ diff, intent = '', memoryCandidates = [], reviewMode = 'standard', customSystemRules = null }) {
+  const parts = [customSystemRules || (reviewMode === 'adversarial' ? ADVERSARIAL_SYSTEM_RULES : BUGBOT_SYSTEM_RULES)];
   if (intent) parts.push(`\nTask / Spec Intent:\n${intent.trim()}`);
   parts.push(`\nGit Diff:\n\`\`\`diff\n${diff}\n\`\`\``);
   if (Array.isArray(memoryCandidates) && memoryCandidates.length) {
@@ -94,6 +106,8 @@ export async function runDiffReview({
   intent = '',
   authorRoute = null,
   excludeFamily = null,
+  excludeFamilies = null,
+  customSystemRules = null,
   preferredModel = null,
   confidentialOnly = false,
   memoryCandidates = [],
@@ -105,6 +119,7 @@ export async function runDiffReview({
   checkKeys = true,
   onUsage = null,
   useCache = true,
+  reviewMode = 'standard',
 } = {}) {
   const started = Date.now();
   const diffObj = diffText !== null
@@ -144,9 +159,10 @@ export async function runDiffReview({
 
   const sanitizedDiff = redactSecrets(diffObj.diff, secretValues);
   const effectiveExclude = excludeFamily || (authorRoute ? routeFamily(authorRoute) : null);
+  const excludedSet = new Set([effectiveExclude, ...(Array.isArray(excludeFamilies) ? excludeFamilies : [])].filter(Boolean));
 
   const cacheKey = (useCache && !preferredModel && (!memoryCandidates || !memoryCandidates.length))
-    ? makeCacheKey('diff_review', [sanitizedDiff, intent, effectiveExclude || ''])
+    ? makeCacheKey('diff_review', [reviewMode, sanitizedDiff, intent, [...excludedSet].sort().join(','), customSystemRules || ''])
     : null;
   if (cacheKey) {
     const hit = sharedResponseCache.get(cacheKey);
@@ -170,21 +186,121 @@ export async function runDiffReview({
     routes = selectRoutes(cfg, { ...selectOpts, preferredModel });
   } else {
     const all = selectRoutes(cfg, selectOpts);
+    const filteredAll = excludedSet.size > 1
+      ? all.filter((r) => !excludedSet.has(routeFamily(r)))
+      : all;
+    const pool = filteredAll.length ? filteredAll : all;
     const isHard = (r) => {
       const cd = cooldowns?.[r.id];
       return Boolean(cd && (cd.kind === 'auth_expired' || cd.kind === 'quota' || cd.kind === 'model_unavailable'));
     };
-    const healthyRest = all.filter((r) => r.type === 'openai_chat' && !isHard(r));
-    const healthyAcp = all.filter((r) => r.type === 'acp' && !isHard(r));
-    const blocked = all.filter((r) => isHard(r));
+    const healthyRest = pool.filter((r) => r.type === 'openai_chat' && !isHard(r));
+    const healthyAcp = pool.filter((r) => r.type === 'acp' && !isHard(r));
+    const blocked = pool.filter((r) => isHard(r));
     routes = [...healthyRest, ...healthyAcp, ...blocked];
   }
   if (!routes.length) {
     return { ok: false, reason: 'Brak dostępnych tras w tierze reviewer.', blocking: [], shouldFix: [], nits: [], memoryApproved: [], memoryRejected: memoryCandidates };
   }
 
-  const prompt = buildReviewPrompt({ diff: sanitizedDiff, intent, memoryCandidates });
+  const prompt = buildReviewPrompt({ diff: sanitizedDiff, intent, memoryCandidates, reviewMode, customSystemRules });
   const errors = [];
+
+  // 2.6: Adversarial Red-Team mode runs up to 2 DISTINCT non-author model families in parallel and merges findings.
+  if (reviewMode === 'adversarial' && !preferredModel) {
+    const picked = [];
+    const seenFams = new Set();
+    for (const r of routes) {
+      const f = routeFamily(r);
+      if (effectiveExclude && f === effectiveExclude) continue;
+      if (seenFams.has(f)) continue;
+      seenFams.add(f);
+      picked.push(r);
+      if (picked.length >= 2) break;
+    }
+    if (picked.length >= 1) {
+      const runOneAdv = async (rt) => {
+        const t0 = Date.now();
+        if (rt.type === 'openai_chat') {
+          const res = await callRest({
+            route: { ...rt, timeoutMs: Math.min(rt.timeoutMs || 60000, 60000) },
+            task: prompt, cwd, filePaths: [], reasoningEffort: 'high', maxFileChars: 100000,
+          });
+          onUsage?.({
+            kind: 'review', routeId: rt.id, engine: 'rest', model: rt.model, tier: 'reviewer',
+            status: res.ok ? 'ok' : 'error', durationMs: Date.now() - t0,
+            inputTokens: res.usage?.prompt_tokens || 0, outputTokens: res.usage?.completion_tokens || 0,
+            tokensEstimated: !res.usage, savedAgyTurn: true,
+          });
+          if (!res.ok) return { ok: false, route: rt, error: res.reason };
+          return { ok: true, route: rt, family: routeFamily(rt), parsed: parseReviewResponse(res.text, memoryCandidates) };
+        }
+        const eng = rt.engine || 'commandcode';
+        const res = await runAcp({
+          route: { ...rt, timeoutMs: 90000 }, acpCfg: resolveAcpEngine(cfg, eng),
+          task: prompt, cwd, allowEdits: false, allowProtected: false, filePaths: [],
+          reasoningEffort: 'high', extraSecrets: secretValues,
+        });
+        if (res.status === 'needs_decision') {
+          cancelPausedSession(res.sessionId);
+          return { ok: false, route: rt, error: 'paused in read-only adversarial review' };
+        }
+        onUsage?.({
+          kind: 'review', routeId: rt.id, engine: eng, model: rt.model, tier: 'reviewer',
+          status: res.status === 'ok' ? 'ok' : 'error', durationMs: Date.now() - t0,
+          inputTokens: Math.ceil(prompt.length / 4), outputTokens: Math.ceil((res.text || '').length / 4),
+          tokensEstimated: true, savedAgyTurn: true,
+        });
+        if (res.status !== 'ok') return { ok: false, route: rt, error: res.error };
+        return { ok: true, route: rt, family: routeFamily(rt), parsed: parseReviewResponse(res.text, memoryCandidates) };
+      };
+
+      const advResults = await Promise.all(picked.map(runOneAdv));
+      const winners = advResults.filter((x) => x.ok);
+      if (winners.length) {
+        const dedupeList = (lists) => {
+          const seen = new Set();
+          const out = [];
+          for (const item of lists) {
+            const key = item.text.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim().slice(0, 80);
+            if (!key || seen.has(key)) continue;
+            seen.add(key);
+            out.push(`[${item.family}/${item.routeId}] ${item.text}`);
+          }
+          return out;
+        };
+        const blocking = dedupeList(winners.flatMap((w) => (w.parsed.blocking || []).map((t) => ({ family: w.family, routeId: w.route.id, text: t }))));
+        const shouldFix = dedupeList(winners.flatMap((w) => (w.parsed.shouldFix || []).map((t) => ({ family: w.family, routeId: w.route.id, text: t }))));
+        const nits = dedupeList(winners.flatMap((w) => (w.parsed.nits || []).map((t) => ({ family: w.family, routeId: w.route.id, text: t }))));
+        const bodyParts = [];
+        if (blocking.length) bodyParts.push(`## Blocking\n${blocking.map((b) => `- ${b}`).join('\n')}`);
+        if (shouldFix.length) bodyParts.push(`## Should-fix\n${shouldFix.map((b) => `- ${b}`).join('\n')}`);
+        if (nits.length) bodyParts.push(`## Nit\n${nits.map((b) => `- ${b}`).join('\n')}`);
+        const noIssues = blocking.length === 0 && shouldFix.length === 0 && nits.length === 0;
+        const result = {
+          ok: true,
+          reviewMode: 'adversarial',
+          routeId: winners.map((w) => w.route.id).join(' + '),
+          model: winners.map((w) => w.route.model).join(' + '),
+          family: winners.map((w) => w.family).join(' + '),
+          excludedFamily: effectiveExclude,
+          sameFamilyFallback: false,
+          truncated: diffObj.truncated,
+          durationMs: Date.now() - started,
+          noIssues,
+          blocking,
+          shouldFix,
+          nits,
+          reviewBody: noIssues ? 'NO_ISSUES' : bodyParts.join('\n\n'),
+          memoryApproved: winners[0].parsed.memoryApproved || [],
+          memoryRejected: winners[0].parsed.memoryRejected || [],
+        };
+        if (cacheKey) sharedResponseCache.set(cacheKey, result, { secretValues });
+        return result;
+      }
+      for (const f of advResults) errors.push(`adv:${f.route.id}: ${f.error}`);
+    }
+  }
 
   // Hedged fast-path when >= 2 healthy REST routes exist and no preferredModel was forced
   const restRoutes = routes.filter((r) => r.type === 'openai_chat');
@@ -231,7 +347,7 @@ export async function runDiffReview({
         durationMs: dur,
         ...parsed,
       };
-      if (cacheKey) sharedResponseCache.set(cacheKey, result);
+      if (cacheKey) sharedResponseCache.set(cacheKey, result, { secretValues });
       return result;
     }
     if (h?.reason) errors.push(`hedged-rest: ${h.reason}`);
@@ -270,7 +386,7 @@ export async function runDiffReview({
         const parsed = parseReviewResponse(r.text, memoryCandidates);
         const fam = routeFamily(route);
         const sameFamilyFallback = Boolean(effectiveExclude && fam === effectiveExclude);
-        return {
+        const result = {
           ok: true,
           routeId: route.id,
           model: route.model,
@@ -281,6 +397,8 @@ export async function runDiffReview({
           durationMs: dur,
           ...parsed,
         };
+        if (cacheKey) sharedResponseCache.set(cacheKey, result, { secretValues });
+        return result;
       }
       errors.push(`${route.id}: ${r.reason}`);
     } else if (route.type === 'acp') {
@@ -322,7 +440,7 @@ export async function runDiffReview({
         const parsed = parseReviewResponse(r.text, memoryCandidates);
         const fam = routeFamily(route);
         const sameFamilyFallback = Boolean(effectiveExclude && fam === effectiveExclude);
-        return {
+        const result = {
           ok: true,
           routeId: route.id,
           model: route.model,
@@ -333,6 +451,8 @@ export async function runDiffReview({
           durationMs: dur,
           ...parsed,
         };
+        if (cacheKey) sharedResponseCache.set(cacheKey, result, { secretValues });
+        return result;
       }
       errors.push(`${route.id}: ${r.error}`);
     }

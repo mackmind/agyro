@@ -51,7 +51,8 @@
       "args": [],
       "supportsMcp": false,
       "extraEnv": {
-        "PERCH_BIN": "path/to/perch.cmd"
+        "PERCH_BIN": "path/to/perch.cmd",
+        "PERCH_SKIP_GLOBAL_SETTINGS": "1"
       },
       "defaultPermissionMode": "take_the_wheel",
       "readOnlyPermissionMode": "plan",
@@ -1136,19 +1137,36 @@
       "plnRate": 4,
       "pricingPer1M": {
         "deepseek-flash": {
-          "input": 0.14,
-          "output": 0.28,
-          "cached": 0.014
+          "input": 0.15,
+          "output": 0.6,
+          "cached": 0.003
         },
         "deepseek-direct/deepseek-flash": {
-          "input": 0.14,
-          "output": 0.28,
-          "cached": 0.014
+          "input": 0.15,
+          "output": 0.6,
+          "cached": 0.003
         },
         "_default": {
-          "input": 0.14,
-          "output": 0.28,
-          "cached": 0.014
+          "input": 0.15,
+          "output": 0.6,
+          "cached": 0.003
+        }
+      },
+      "peakPricingPer1M": {
+        "deepseek-flash": {
+          "input": 0.3,
+          "output": 1.2,
+          "cached": 0.006
+        },
+        "deepseek-direct/deepseek-flash": {
+          "input": 0.3,
+          "output": 1.2,
+          "cached": 0.006
+        },
+        "_default": {
+          "input": 0.3,
+          "output": 1.2,
+          "cached": 0.006
         }
       }
     }

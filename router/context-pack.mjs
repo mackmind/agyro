@@ -7,6 +7,7 @@
 //   - Cascade handoff compression (run-length tool dedup, capped git status, truncated errors).
 import fs from 'node:fs';
 import path from 'node:path';
+import { buildOneHopSymbolBlock } from './symbol-graph.mjs';
 
 export const CONTEXT_MODES = ['auto', 'full', 'compact', 'outline', 'off'];
 
@@ -251,6 +252,56 @@ function sliceHeadTail(text, budget) {
   return `${text.slice(0, head)}${marker}${tail > 0 ? text.slice(-tail) : ''}`;
 }
 
+function extractQueryIdentifiers(taskQuery) {
+  const raw = String(taskQuery || '');
+  if (!raw) return [];
+  const stop = new Set(['that', 'this', 'with', 'from', 'have', 'will', 'when', 'only', 'file', 'code', 'test', 'function', 'return', 'const', 'import', 'export', 'should', 'make', 'update', 'change', 'check']);
+  const out = [];
+  for (const m of raw.matchAll(/\b[A-Za-z_][A-Za-z0-9_]{3,}\b/g)) {
+    const tok = m[0];
+    if (stop.has(tok.toLowerCase()) || out.includes(tok)) continue;
+    out.push(tok);
+    if (out.length >= 12) break;
+  }
+  return out;
+}
+
+export function sliceAroundSymbols(text, budget, identifiers = [], windowLines = 40) {
+  if (!identifiers?.length || budget <= 0 || text.length <= budget) return sliceHeadTail(text, budget);
+  const lines = String(text || '').split(/\r?\n/);
+  if (lines.length <= windowLines * 2) return sliceHeadTail(text, budget);
+  const hits = [];
+  for (let i = 0; i < lines.length; i++) {
+    if (identifiers.some((id) => lines[i].includes(id))) hits.push(i);
+  }
+  if (!hits.length) return sliceHeadTail(text, budget);
+
+  // Merge overlapping [hit - windowLines, hit + windowLines] ranges, always keeping a small import head.
+  const ranges = [[0, Math.min(24, lines.length - 1)]];
+  for (const h of hits) {
+    const s = Math.max(0, h - windowLines);
+    const e = Math.min(lines.length - 1, h + windowLines);
+    const prev = ranges[ranges.length - 1];
+    if (s <= prev[1] + 2) prev[1] = Math.max(prev[1], e);
+    else ranges.push([s, e]);
+  }
+  const chunks = [];
+  let used = 0;
+  for (const [s, e] of ranges) {
+    const header = s === 0 ? '' : `\n[... lines skipped before L${s + 1} ...]\n`;
+    const body = lines.slice(s, e + 1).map((l, idx) => `L${s + idx + 1}: ${l}`).join('\n');
+    const piece = header + body;
+    if (used + piece.length > budget) {
+      const rem = budget - used - header.length;
+      if (rem > 200) chunks.push(header + body.slice(0, rem) + '\n[... truncated ...]');
+      break;
+    }
+    chunks.push(piece);
+    used += piece.length;
+  }
+  return chunks.join('\n') || sliceHeadTail(text, budget);
+}
+
 export function packRestFiles({
   filePaths = [],
   cwd = process.cwd(),
@@ -260,8 +311,11 @@ export function packRestFiles({
   thresholdChars = null,
   targetChars = null,
   forceTight = false,
+  taskQuery = '',
+  includeOneHopSymbols = true,
 } = {}) {
   const effectiveMode = normalizeContextMode(mode, 'auto');
+  const queryIdentifiers = extractQueryIdentifiers(taskQuery);
   const stats = {
     mode: effectiveMode,
     effectiveMode,
@@ -362,7 +416,9 @@ export function packRestFiles({
     const perFileMax = Math.max(400, Math.floor(limitChars / readable.length));
     for (const it of readable) {
       if (it.content.length > perFileMax) {
-        it.content = sliceHeadTail(it.content, perFileMax);
+        it.content = queryIdentifiers.length
+          ? sliceAroundSymbols(it.raw, perFileMax, queryIdentifiers)
+          : sliceHeadTail(it.content, perFileMax);
         it.state = it.state === 'outline' ? 'outline' : 'truncated';
       }
     }
@@ -442,7 +498,10 @@ export function packRestFiles({
   if (stats.savedChars > 0 || stats.filesOutlined > 0 || stats.filesCompacted > 0 || stats.filesTruncated > 0) {
     header += `\n[context-pack: mode=${effectiveMode}${forceTight ? '/tight' : ''}, ${stats.rawChars} -> ${stats.packedChars} chars (-${stats.savedPct}%), full=${stats.filesFull}, compact=${stats.filesCompacted}, outline=${stats.filesOutlined}; pass file_context_mode="full" for raw]`;
   }
-  return { text: header + parts.join('\n'), stats };
+  const oneHop = (includeOneHopSymbols && effectiveMode === 'auto')
+    ? buildOneHopSymbolBlock({ filePaths, cwd })
+    : '';
+  return { text: header + parts.join('\n') + (oneHop ? `\n\n${oneHop}` : ''), stats };
 }
 
 export function buildAcpFileContext({
@@ -537,6 +596,11 @@ export function buildAcpFileContext({
   let text = `\n\nRelevant files (relative to ${cwd}):\n${lines.join('\n')}`;
   if (stats.outlinedFiles > 0) {
     text += '\n[Context hint: read only needed line ranges (@L) for large files instead of full dumps; keep shell outputs bounded with head/tail/filters.]';
+  }
+  const engLc = String(engineName || '').toLowerCase();
+  if (effectiveMode === 'auto' && (engLc === 'freebuff' || engLc === 'perch')) {
+    const oneHop = buildOneHopSymbolBlock({ filePaths, cwd, maxTotalChars: 2500 });
+    if (oneHop) text += `\n\n${oneHop}`;
   }
   return { text, stats };
 }

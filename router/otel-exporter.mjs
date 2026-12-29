@@ -47,6 +47,7 @@ export function buildGenAiOtlpSpan(ev, { nowMs = Date.now() } = {}) {
     attr('agyro.limit_kind', ev.limitKind),
     attr('agyro.w1.passed', ev.w1Passed),
     attr('agyro.w2.blocking_count', ev.w2BlockingCount),
+    attr('agyro.caller_tag', ev.callerTag),
     attr('agyro.cost_usd', ev.costUsd),
   ].filter(Boolean);
 
@@ -55,11 +56,11 @@ export function buildGenAiOtlpSpan(ev, { nowMs = Date.now() } = {}) {
       resource: {
         attributes: [
           { key: 'service.name', value: { stringValue: 'agyro' } },
-          { key: 'service.version', value: { stringValue: '3.0.0' } },
+          { key: 'service.version', value: { stringValue: '3.2.0' } },
         ],
       },
       scopeSpans: [{
-        scope: { name: 'agyro.router', version: '3.0.0' },
+        scope: { name: 'agyro.router', version: '3.2.0' },
         spans: [{
           traceId,
           spanId,

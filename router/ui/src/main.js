@@ -3,7 +3,7 @@ import { z } from 'zod';
 import { getStoredLang, setStoredLang, resolveLang, createT } from './i18n.js';
 import { agyroIconSvg } from './icon.js';
 
-const app = new App({ name: 'agyro', version: '3.0.0' }, {});
+const app = new App({ name: 'agyro', version: '3.2.0' }, {});
 const root = document.getElementById('root');
 
 const DEFAULT_TIERS = ['neon', 'helium', 'advanced', 'reviewer', 'coder', 'routine', 'multimodal'];
@@ -104,7 +104,7 @@ function activeBanner(tasks) {
   const now = Date.now();
   return tasks.map((task) => {
     const sec = Math.max(0, Math.round((now - Date.parse(task.startedAt)) / 1000));
-    return `<div class="active-banner"><span class="dot"></span><strong>${esc(T('working'))}</strong> ${esc(task.label)} <span class="pill info">${esc(task.engine)} · ${esc(task.model)}</span> <span class="pill">${sec} s</span>${task.note ? ` <span class="pill warn">${esc(task.note)}</span>` : ''} <span class="model">${esc(task.taskPreview)}</span></div>`;
+    return `<div class="active-banner"><span class="dot"></span><strong>${esc(T('working'))}</strong> ${esc(task.label)} <span class="pill info">${esc(task.engine)} · ${esc(task.model)}</span>${task.callerTag ? ` <span class="pill">${esc(task.callerTag)}</span>` : ''} <span class="pill">${sec} s</span>${task.note ? ` <span class="pill warn">${esc(task.note)}</span>` : ''} <span class="model">${esc(task.taskPreview)}</span></div>`;
   }).join('');
 }
 
@@ -114,7 +114,7 @@ function recentSection(runs) {
     ? runs.slice(0, 5).map((r) => {
       const cls = r.status === 'ok' ? 'ok' : (r.status === 'needs_decision' ? 'warn' : 'bad');
       const meta = [r.appliedEffort && `effort:${r.appliedEffort}`, r.appliedContextWindow && `ctx:${r.appliedContextWindow}`, r.limitKind && `limit:${r.limitKind}`].filter(Boolean).join(' · ');
-      return `<div class="recent-item"><span class="pill ${cls}">${esc(r.status)}</span><strong>${esc(r.routeId)}</strong><span class="pill">${(r.durationMs / 1000).toFixed(1)} s</span>${meta ? `<span class="pill info">${esc(meta)}</span>` : ''}<span class="model">${esc(r.taskPreview)}</span></div>`;
+      return `<div class="recent-item"><span class="pill ${cls}">${esc(r.status)}</span><strong>${esc(r.routeId)}</strong>${r.callerTag ? `<span class="pill">${esc(r.callerTag)}</span>` : ''}<span class="pill">${(r.durationMs / 1000).toFixed(1)} s</span>${meta ? `<span class="pill info">${esc(meta)}</span>` : ''}<span class="model">${esc(r.taskPreview)}</span></div>`;
     }).join('')
     : '';
   return `<div class="recent"><div class="row"><strong>${esc(T('recent_runs', { n: runs.length }))}</strong><span class="sp"></span><button data-act="togglerecent">${esc(S.showRecent ? T('hide') : T('show'))}</button></div>${items}</div>`;
@@ -319,6 +319,12 @@ function usageView() {
 
 function matrixView(st) {
   const strategy = st?.routingStrategy || 'adaptive';
+  const d = S.busy ? 'disabled' : '';
+  const stratSel = `<label class="ctl">Strategy<select data-ctl="routing_strategy" ${d}>${['bandit', 'adaptive', 'static'].map((s) => `<option value="${s}" ${strategy === s ? 'selected' : ''}>${s}</option>`).join('')}</select></label>`;
+  const leases = Array.isArray(st?.engineLeases) ? st.engineLeases : [];
+  const leaseHtml = leases.length
+    ? leases.map((l) => `<span class="pill info">lease:${esc(l.engine)}#${esc(l.slot)}${l.taskId ? ` (${esc(String(l.taskId).slice(0, 12))})` : ''}</span>`).join(' ')
+    : '';
   const pools = Object.entries(st?.circuitBreakers?.pools || {});
   const poolHtml = pools.length
     ? pools.map(([p, info]) => `<span class="pill ${info.state === 'OPEN' ? 'bad' : 'warn'}">${esc(p)}: ${esc(info.state)}</span>`).join(' ')
@@ -331,7 +337,7 @@ function matrixView(st) {
     }).join(' → ');
     return `<tr><td><strong>${esc(tierLabel(tn))}</strong></td><td>${esc(t.fallbackTier || '—')}</td><td>${(t.routes || []).length}</td><td class="model">${topRoutes || '—'}</td></tr>`;
   }).join('');
-  return `<div class="tier-bar"><strong>${esc(T('tab_matrix'))}</strong><span class="pill info">strategy: ${esc(strategy)}</span><span class="sp"></span>${poolHtml}</div>
+  return `<div class="tier-bar"><strong>${esc(T('tab_matrix'))}</strong>${stratSel}<span class="sp"></span>${leaseHtml} ${poolHtml}</div>
     <table class="utbl"><thead><tr><th>Tier</th><th>Fallback</th><th>Routes</th><th>Top routes (EWMA)</th></tr></thead><tbody>${rows}</tbody></table>`;
 }
 
@@ -471,7 +477,7 @@ function render() {
 
   root.innerHTML = `
     <div class="top">
-      <span class="brand">${agyroIconSvg(22)}<h1>agyro <small style="font-weight:400;opacity:.7">v${esc(st.version || '3.0.0')}</small></h1></span>
+      <span class="brand">${agyroIconSvg(22)}<h1>agyro <small style="font-weight:400;opacity:.7">v${esc(st.version || '3.2.0')}</small></h1></span>
       ${enginePills}
       <span class="pill">${esc(T('enabled_count', { a: enabled, b: st.routes.length }))}</span>
       ${savedPill}
@@ -578,6 +584,7 @@ root.addEventListener('change', (e) => {
   if (ctl === 'effort' && id) act({ action: 'update_route', id, defaultEffort: e.target.value });
   if (ctl === 'context' && id) act({ action: 'update_route', id, defaultContextWindow: e.target.value });
   if (ctl === 'permission_policy') act({ action: 'set_permission_policy', policy: e.target.value });
+  if (ctl === 'routing_strategy') act({ action: 'set_routing_strategy', strategy: e.target.value });
   if (ctl === 'tier_permission_policy') act({ action: 'set_permission_policy', tier: e.target.dataset.tier, policy: e.target.value });
   if (ctl === 'tier_fallback') act({ action: 'tier_fallback', tier: e.target.dataset.tier, fallbackTier: e.target.value });
   if (ctl === 'tier_pick') { S.assignRouteId = e.target.value; render(); }
@@ -657,4 +664,4 @@ await app.connect();
 applyCtx(app.getHostContext());
 S.caps.context = Boolean(app.getHostCapabilities()?.updateModelContext);
 render();
-setTimeout(() => { if (!S.state) act({ action: 'refresh' }); }, 300);
+setTimeout(() => { if (!S.state?.routes) act({ action: 'refresh' }); }, 300);

@@ -33,6 +33,14 @@ Every Google AI Pro capability in `agyro` is optional, degrades cleanly to stand
 - **SiliconFlow Balance Probe (`router/usage-tracker.mjs`):** When deprecated `GET /v1/user/info` returns HTTP 410, performs a cached (30 min) `max_tokens: 1` probe to `api.siliconflow.com/v1/chat/completions` using `SILICONFLOW_API_KEY` only (no Google credentials).
 - **Graceful Process Tree Cleanup (`router/acp-client.mjs` + shims):** Sends `session/cancel` + `stdin.end()` before force-killing only the spawned child PID tree (`taskkill /PID /T /F` on Windows).
 
+## v3.2 SOTA, Concurrency & Built-in Mode Integration Boundaries
+
+- **Strictly one-way Antigravity mode integrations (`skills/agyro-workflows/SKILL.md`):** Recipes for `run_workflow`, `/boost`, `/swarm` (`Swarm Board`), `/teamwork`, `/goal`, and `/schedule` invoke `agyro` strictly from official Antigravity sessions/workflows via documented MCP stdio (`call_tool`). `agyro` never invokes `agy`, never writes to internal Antigravity or Swarm UI state databases, and never emits `auto_approve` or `mcp(*)` rules.
+- **Fast-Apply REST Patching (`router/patch-applier.mjs`) & Safe Verify Runner (`router/verify-runner.mjs`):** Enforces strict `cwd` containment, `blockedWritePaths`, `safety-rules.mjs` predicates, zero shell metacharacters, and `shell: false` allowlisted test/lint subcommands only (blocks `node -e` and chaining).
+- **Cross-Process Engine Leasing (`router/engine-lease.mjs`) & Tournament (`router/tournament-runner.mjs`):** Uses purely local lockfiles under `runs/locks/` and detached local `git worktree` directories with `buildSanitizedEnv()` on every candidate subprocess.
+- **Adversarial Red-Team Review (`router/diff-reviewer.mjs`):** Runs 2 distinct non-author model families strictly in read-only mode after the mandatory Secret Gate.
+- **SessionStart Status Hook (`hooks/agyro-status-hook.mjs`):** Zero-network, fail-open local read of `runs/usage-summary.json` and `runs/circuit-breakers.json`.
+
 ## Self-Verification Checklist
 
 Run these commands from the repository root. Every check is local.

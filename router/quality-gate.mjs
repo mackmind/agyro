@@ -4,11 +4,14 @@
 //   2. Lint / Syntax / Typecheck on changed files only (zero duplicate tools per language).
 //   3. Targeted fast tests (per-repo .agents/bugbot.json or matched test file, hard timeout).
 // Pure Node ESM, zero external deps, windowsHide: true on all subprocesses.
-import { spawnSync } from 'node:child_process';
+import { spawnSync, execFile } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { promisify } from 'node:util';
 import { redactSecrets } from './redact.mjs';
+
+const execFileAsync = promisify(execFile);
 
 const DEFAULT_TIMEOUT_MS = 25000;
 const MAX_OUTPUT_CHARS = 3000;
@@ -203,6 +206,17 @@ export function findNearestManifestRoots(cwd, files, manifestName) {
   return [...groups.values()];
 }
 
+function getNewUntrackedFiles(cwd, baseRef = null) {
+  const r = runCmd('git', ['ls-files', '--others', '--exclude-standard'], { cwd, timeoutMs: 5000 });
+  if (r.status !== 0 || !r.stdout) return [];
+  const untracked = r.stdout.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+  if (!baseRef || !untracked.length) return untracked;
+  const tree = runCmd('git', ['ls-tree', '-r', '--name-only', baseRef], { cwd, timeoutMs: 5000 });
+  if (tree.status !== 0) return untracked;
+  const inBase = new Set(tree.stdout.split(/\r?\n/).map((s) => s.trim()).filter(Boolean));
+  return untracked.filter((f) => !inBase.has(f));
+}
+
 export function getChangedFiles(cwd, { baseRef = null, paths = null } = {}) {
   if (Array.isArray(paths) && paths.length) {
     return paths
@@ -213,6 +227,7 @@ export function getChangedFiles(cwd, { baseRef = null, paths = null } = {}) {
   if (baseRef) {
     const r = runCmd('git', ['diff', '--name-only', '--diff-filter=ACMR', baseRef], { cwd, timeoutMs: 5000 });
     if (r.status === 0) for (const l of r.stdout.split(/\r?\n/)) if (l.trim()) files.add(l.trim());
+    for (const u of getNewUntrackedFiles(cwd, baseRef)) files.add(u);
   } else {
     const r1 = runCmd('git', ['diff', '--name-only', '--diff-filter=ACMR', 'HEAD'], { cwd, timeoutMs: 5000 });
     if (r1.status === 0) {
@@ -221,8 +236,7 @@ export function getChangedFiles(cwd, { baseRef = null, paths = null } = {}) {
       const r1b = runCmd('git', ['diff', '--name-only', '--diff-filter=ACMR'], { cwd, timeoutMs: 5000 });
       if (r1b.status === 0) for (const l of r1b.stdout.split(/\r?\n/)) if (l.trim()) files.add(l.trim());
     }
-    const r2 = runCmd('git', ['ls-files', '--others', '--exclude-standard'], { cwd, timeoutMs: 5000 });
-    if (r2.status === 0) for (const l of r2.stdout.split(/\r?\n/)) if (l.trim()) files.add(l.trim());
+    for (const u of getNewUntrackedFiles(cwd, null)) files.add(u);
   }
   return [...files].filter((f) => fs.existsSync(path.join(cwd, f)));
 }
@@ -236,20 +250,18 @@ export function getDiffText(cwd, { baseRef = null, contextLines = 8, maxChars = 
     r = runCmd('git', ['diff', `-U${contextLines}`], { cwd, timeoutMs: 8000 });
   }
   let diff = r.stdout || '';
-  if (!baseRef) {
-    const untracked = runCmd('git', ['ls-files', '--others', '--exclude-standard'], { cwd, timeoutMs: 5000 });
-    if (untracked.status === 0 && untracked.stdout) {
-      for (const rel of untracked.stdout.split(/\r?\n/).map((s) => s.trim()).filter(Boolean).slice(0, 12)) {
-        const abs = path.join(cwd, rel);
-        try {
-          const st = fs.statSync(abs);
-          if (st.size > 40000) continue;
-          const body = fs.readFileSync(abs, 'utf8');
-          if (body.includes('\u0000')) continue;
-          const lines = body.split(/\r?\n/).map((l) => '+' + l).join('\n');
-          diff += `\n--- /dev/null\n+++ b/${rel}\n@@ -0,0 +1,${body.split(/\r?\n/).length} @@\n${lines}\n`;
-        } catch { /* ignore */ }
-      }
+  const newUntracked = getNewUntrackedFiles(cwd, baseRef);
+  if (newUntracked.length) {
+    for (const rel of newUntracked.slice(0, 12)) {
+      const abs = path.join(cwd, rel);
+      try {
+        const st = fs.statSync(abs);
+        if (st.size > 40000) continue;
+        const body = fs.readFileSync(abs, 'utf8');
+        if (body.includes('\u0000')) continue;
+        const lines = body.split(/\r?\n/).map((l) => '+' + l).join('\n');
+        diff += `\n--- /dev/null\n+++ b/${rel}\n@@ -0,0 +1,${body.split(/\r?\n/).length} @@\n${lines}\n`;
+      } catch { /* ignore */ }
     }
   }
   const truncated = diff.length > maxChars;
@@ -951,6 +963,127 @@ export function runQualityGate({
 
   // Step 3: Targeted tests (or full check if mode === 'full' and configured)
   if (mode !== 'lint_only') {
+    const targeted = checkTargetedTests(absCwd, changedFiles, repoCfg, timeoutMs, secretValues);
+    if (Array.isArray(targeted)) checks.push(...targeted);
+    else checks.push(targeted);
+  }
+
+  const failed = checks.filter((c) => c.status === 'FAIL');
+  const passed = checks.filter((c) => c.status === 'PASS');
+  const skipped = checks.filter((c) => c.status === 'SKIPPED');
+  const ok = failed.length === 0;
+
+  const lines = [
+    `### Warstwa 1 — Deterministyczna Bramka Jakości (${ok ? 'PASS' : 'FAIL'})`,
+    `- Katalog: ${absCwd}${cfgPath ? ` (config: ${path.basename(cfgPath)})` : ''}`,
+    `- Zmienione pliki: ${changedFiles.length}${changedFiles.length ? ` (${changedFiles.slice(0, 12).join(', ')}${changedFiles.length > 12 ? '…' : ''})` : ''}`,
+    `- Podsumowanie: ${passed.length} PASS · ${failed.length} FAIL · ${skipped.length} SKIPPED (${Date.now() - started} ms)`,
+    '',
+  ];
+  for (const c of checks) {
+    const tag = c.status === 'PASS' ? '✅ PASS' : (c.status === 'FAIL' ? '❌ FAIL' : '⏭️ SKIPPED');
+    lines.push(`- **${c.name}** [${tag}]: ${c.detail}`);
+  }
+
+  return {
+    ok,
+    secretBlocked,
+    changedFiles,
+    checks,
+    failedChecks: failed,
+    durationMs: Date.now() - started,
+    summary: lines.join('\n'),
+  };
+}
+
+// O-2: Async parallel wrapper for runQualityGate so the MCP event loop never blocks
+// during slow checks (pyright, clippy, golangci-lint). Secret Gate runs first.
+export async function runQualityGateAsync({
+  cwd,
+  baseRef = null,
+  paths = null,
+  mode = 'fast',
+  timeoutMs = DEFAULT_TIMEOUT_MS,
+  secretValues = [],
+} = {}) {
+  const started = Date.now();
+  const absCwd = path.resolve(cwd || process.cwd());
+  if (!fs.existsSync(absCwd)) {
+    return { ok: false, secretBlocked: false, summary: `Katalog nie istnieje: ${absCwd}`, checks: [], changedFiles: [], durationMs: 0 };
+  }
+  const { path: cfgPath, config: repoCfg } = loadRepoGateConfig(absCwd);
+  const changedFiles = getChangedFiles(absCwd, { baseRef, paths });
+  const checks = [];
+
+  const secretResult = runSecretGate(absCwd, { baseRef, timeoutMs: Math.min(timeoutMs, 15000), secretValues });
+  checks.push(secretResult);
+  const secretBlocked = secretResult.status === 'FAIL';
+
+  // Run independent JS syntax checks asynchronously + yield event loop between language checks.
+  const yieldTick = () => new Promise((r) => setImmediate(r));
+  const pyFiles = changedFiles.filter((f) => f.endsWith('.py'));
+  const jsFiles = changedFiles.filter((f) => /\.(?:m?js|cjs|jsx|ts|tsx)$/i.test(f));
+  const psFiles = changedFiles.filter((f) => /\.ps1$/i.test(f));
+  const shFiles = changedFiles.filter((f) => /\.(?:sh|bash)$/i.test(f));
+  const rustFiles = changedFiles.filter((f) => /\.rs$/i.test(f) || /(?:^|\/)Cargo\.toml$/i.test(f));
+  const goFiles = changedFiles.filter((f) => /\.go$/i.test(f) || /(?:^|\/)go\.mod$/i.test(f));
+
+  const plainJs = jsFiles.filter((f) => /\.(?:m?js|cjs)$/i.test(f));
+  const tasks = [];
+  if (plainJs.length) {
+    tasks.push((async () => {
+      const t0 = Date.now();
+      const failed = [];
+      await Promise.all(plainJs.map(async (f) => {
+        try {
+          await execFileAsync(process.execPath, ['--check', f], { cwd: absCwd, timeout: 8000, windowsHide: true });
+        } catch (e) {
+          failed.push(`${f}: ${clip(e?.stderr || e?.stdout || e?.message, secretValues)}`);
+        }
+      }));
+      return [{
+        name: 'js:node-check',
+        status: failed.length ? 'FAIL' : 'PASS',
+        files: plainJs.length,
+        durationMs: Date.now() - t0,
+        detail: failed.length ? failed.join('\n') : `składnia OK (${plainJs.length} plików)`,
+      }];
+    })());
+  }
+  const nonPlainJs = jsFiles.filter((f) => !/\.(?:m?js|cjs)$/i.test(f));
+  if (nonPlainJs.length) {
+    tasks.push((async () => { await yieldTick(); return checkJsTs(absCwd, jsFiles, timeoutMs, secretValues); })());
+  } else if (jsFiles.length) {
+    const localEslint = path.join(absCwd, 'node_modules', '.bin', process.platform === 'win32' ? 'eslint.cmd' : 'eslint');
+    const biome = fs.existsSync(localEslint) ? null : resolveTool('biome');
+    if (fs.existsSync(localEslint) || biome) {
+      tasks.push((async () => {
+        await yieldTick();
+        const bin = fs.existsSync(localEslint) ? localEslint : biome;
+        const args = fs.existsSync(localEslint) ? ['--no-warn-ignored', ...jsFiles] : ['lint', '--diagnostic-level=error', ...jsFiles];
+        const r = runCmd(bin, args, { cwd: absCwd, timeoutMs });
+        return [{
+          name: fs.existsSync(localEslint) ? 'js:eslint(local)' : 'js:biome',
+          status: r.timedOut ? 'FAIL' : (r.status === 0 ? 'PASS' : 'FAIL'),
+          files: jsFiles.length,
+          exitCode: r.status,
+          durationMs: r.durationMs,
+          detail: r.status === 0 ? `0 błędów (${jsFiles.length} plików)` : clip(r.stdout || r.stderr || r.error, secretValues),
+        }];
+      })());
+    }
+  }
+  if (pyFiles.length) tasks.push((async () => { await yieldTick(); return checkPython(absCwd, pyFiles, repoCfg, timeoutMs, secretValues); })());
+  if (psFiles.length) tasks.push((async () => { await yieldTick(); return checkPowerShell(absCwd, psFiles, repoCfg, timeoutMs, secretValues); })());
+  if (shFiles.length) tasks.push((async () => { await yieldTick(); return checkShell(absCwd, shFiles, timeoutMs, secretValues); })());
+  if (rustFiles.length) tasks.push((async () => { await yieldTick(); return checkRust(absCwd, rustFiles, repoCfg, timeoutMs, secretValues); })());
+  if (goFiles.length) tasks.push((async () => { await yieldTick(); return checkGo(absCwd, goFiles, repoCfg, timeoutMs, secretValues); })());
+
+  const langResults = await Promise.all(tasks);
+  for (const arr of langResults) checks.push(...arr);
+
+  if (mode !== 'lint_only') {
+    await yieldTick();
     const targeted = checkTargetedTests(absCwd, changedFiles, repoCfg, timeoutMs, secretValues);
     if (Array.isArray(targeted)) checks.push(...targeted);
     else checks.push(targeted);

@@ -1168,7 +1168,7 @@ test('ACP permissionPolicy: turbo / edits_only / ask, per-tier override, and har
       await rpc(1, 'initialize', { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 't', version: '1' } });
 
       // Default fallback when acp.permissionPolicy is absent -> 'turbo', tiers -> 'inherit'
-      const list1 = await rpc(2, 'tools/call', { name: 'list_router_models', arguments: {} });
+      const list1 = await rpc(2, 'tools/call', { name: 'list_router_models', arguments: { include_ui_state: true } });
       assert.equal(list1.result.structuredContent.acpPermissionPolicy, 'turbo');
       assert.equal(list1.result.structuredContent.tiers.coder.permissionPolicy, 'inherit');
       assert.equal(list1.result.structuredContent.tiers.routine.permissionPolicy, 'inherit');
@@ -1980,7 +1980,7 @@ test('Wave 3: computeAllMonthlyCosts covers gemini + meta + deepseek families fr
     assert.equal(all.deepseek.family, 'deepseek');
     assert.equal(all.deepseek.calls, 1);
     assert.equal(all.deepseek.limitUsd, 0);
-    assert.ok(Math.abs(all.deepseek.spentUsd - 0.14) < 0.005, `deepseek ~$0.14, got ${all.deepseek.spentUsd}`);
+    assert.ok(Math.abs(all.deepseek.spentUsd - 0.15) < 0.005 || Math.abs(all.deepseek.spentUsd - 0.30) < 0.005, `deepseek ~$0.15 off-peak or ~$0.30 peak, got ${all.deepseek.spentUsd}`);
   } finally {
     try { fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch { /* ignore */ }
   }

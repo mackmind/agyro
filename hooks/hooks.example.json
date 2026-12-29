@@ -11,5 +11,10 @@
     "SessionStart": [
       { "type": "command", "command": "node hooks/ard-hook.mjs", "timeout": 8 }
     ]
+  },
+  "agyro-status": {
+    "SessionStart": [
+      { "type": "command", "command": "node hooks/agyro-status-hook.mjs", "timeout": 5 }
+    ]
   }
 }

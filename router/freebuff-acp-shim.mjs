@@ -173,7 +173,7 @@ async function handleMessage(msg) {
     }
     return reply(id, {
       protocolVersion: 1,
-      agentInfo: { name: "freebuff-acp-shim", version: "3.0.0" },
+      agentInfo: { name: "freebuff-acp-shim", version: "3.2.0" },
       agentCapabilities: {
         promptCapabilities: { image: false, audio: false, embeddedContext: false },
         loadSession: false,

@@ -76,14 +76,31 @@ function interpolateConfig(node, vars) {
   return node;
 }
 
+const configCache = new Map(); // absConfigPath -> { mainSig, localSig, cfg }
+
+function statSig(p) {
+  try {
+    const st = fs.statSync(p);
+    return `${st.mtimeMs}:${st.size}`;
+  } catch {
+    return 'missing';
+  }
+}
+
 export function loadConfig(configPath) {
   const absConfigPath = path.resolve(configPath);
+  const localPath = path.join(path.dirname(absConfigPath), 'models.local.json');
+  const mainSig = statSig(absConfigPath);
+  const localSig = statSig(localPath);
+  const cached = configCache.get(absConfigPath);
+  if (cached && cached.mainSig === mainSig && cached.localSig === localSig) {
+    return structuredClone(cached.cfg);
+  }
   const raw = fs.readFileSync(absConfigPath, 'utf8').replace(/^\uFEFF/, '');
   const cfg = JSON.parse(raw);
   if (!cfg || typeof cfg !== 'object') throw new Error('models.json: root must be an object');
 
-  const localPath = path.join(path.dirname(absConfigPath), 'models.local.json');
-  if (fs.existsSync(localPath)) {
+  if (localSig !== 'missing') {
     const localRaw = fs.readFileSync(localPath, 'utf8').replace(/^\uFEFF/, '');
     const local = JSON.parse(localRaw);
     if (isPlainObject(local)) mergeLocalOverlay(cfg, local);
@@ -156,14 +173,17 @@ export function loadConfig(configPath) {
   }
   // Attach defaults gently: cfg.planLimits values win, missing nested keys filled.
   cfg.planLimits = getPlanLimits(cfg);
+  configCache.set(absConfigPath, { mainSig, localSig, cfg: structuredClone(cfg) });
   return cfg;
 }
 
 export function saveConfig(configPath, cfg) {
+  const absConfigPath = path.resolve(configPath);
   try { fs.copyFileSync(configPath, configPath + '.bak'); } catch { /* first save */ }
   const tmp = configPath + '.tmp';
   fs.writeFileSync(tmp, JSON.stringify(cfg, null, 2) + '\n', 'utf8');
   fs.renameSync(tmp, configPath);
+  configCache.delete(absConfigPath);
 }
 
 function routeMatches(route, p) {
@@ -254,10 +274,13 @@ export function selectRoutes(cfg, {
   exhaustedProviders = null,
   routingStrategy = null,
   adaptiveScores = null,
+  banditScores = null,
+  activeLocks = null,
   allowEdits = false,
   circuitBreakerSnapshot = null,
 } = {}) {
   const byId = new Map(cfg.cascade.map((r) => [r.id, r]));
+  const tierBucket = new Map(); // route.id -> tier hop depth (0 = primary tier, 1 = first fallbackTier, ...)
   let effectiveTier = tier;
   if ((!effectiveTier || effectiveTier === 'auto') && hasImages && cfg.tiers?.multimodal) {
     effectiveTier = 'multimodal';
@@ -269,6 +292,7 @@ export function selectRoutes(cfg, {
     const seen = new Set();
     const visitedTiers = new Set();
     let cur = effectiveTier;
+    let hop = 0;
     while (cur && cfg.tiers[cur] && !visitedTiers.has(cur)) {
       visitedTiers.add(cur);
       const tCfg = cfg.tiers[cur];
@@ -277,16 +301,19 @@ export function selectRoutes(cfg, {
         const r = byId.get(rid);
         if (r && r.enabled !== false) {
           seen.add(rid);
+          tierBucket.set(r.id, hop);
           picked.push(r);
         }
       }
       if (strictTier) break;
+      hop++;
       cur = tCfg.fallbackTier || null;
     }
     if (!strictTier && fallbackToCascade) {
       for (const r of cfg.cascade) {
         if (r.enabled !== false && !seen.has(r.id)) {
           seen.add(r.id);
+          tierBucket.set(r.id, hop);
           picked.push(r);
         }
       }
@@ -294,6 +321,7 @@ export function selectRoutes(cfg, {
     routes = picked;
   } else {
     routes = cfg.cascade.filter((r) => r.enabled !== false);
+    for (const r of routes) tierBucket.set(r.id, 0);
   }
 
   if (mode === 'acp_only') routes = routes.filter((r) => r.type === 'acp');
@@ -368,14 +396,35 @@ export function selectRoutes(cfg, {
       const st = healthStats[r.id];
       return (st?.degraded || (Number(st?.consecutiveFailures) || 0) >= 3) ? 1 : 0;
     };
-    routes = [...routes].sort((a, b) => degradedRank(a) - degradedRank(b));
+    const indexMap = new Map(routes.map((r, i) => [r.id, i]));
+    routes = [...routes].sort((a, b) => {
+      const deg = degradedRank(a) - degradedRank(b);
+      if (deg !== 0) return deg;
+      const hopDiff = (tierBucket.get(a.id) ?? 0) - (tierBucket.get(b.id) ?? 0);
+      if (hopDiff !== 0) return hopDiff;
+      return (indexMap.get(a.id) ?? 0) - (indexMap.get(b.id) ?? 0);
+    });
   }
 
   const effectiveStrategy = routingStrategy || cfg?.routing?.strategy || 'adaptive';
-  if (effectiveStrategy === 'adaptive' && !preferredModel && adaptiveScores && typeof adaptiveScores === 'object') {
+  if (effectiveStrategy === 'bandit' && !preferredModel && banditScores && typeof banditScores === 'object') {
+    const indexMap = new Map(routes.map((r, i) => [r.id, i]));
+    routes = [...routes].sort((a, b) => {
+      const hopDiff = (tierBucket.get(a.id) ?? 0) - (tierBucket.get(b.id) ?? 0);
+      if (hopDiff !== 0) return hopDiff;
+      const sa = banditScores[a.id];
+      const sb = banditScores[b.id];
+      if (sa && sb && Math.abs((sb.sampledScore ?? 0) - (sa.sampledScore ?? 0)) > 0.001) {
+        return (sb.sampledScore ?? 0) - (sa.sampledScore ?? 0);
+      }
+      return (indexMap.get(a.id) ?? 0) - (indexMap.get(b.id) ?? 0);
+    });
+  } else if (effectiveStrategy === 'adaptive' && !preferredModel && adaptiveScores && typeof adaptiveScores === 'object') {
     const indexMap = new Map(routes.map((r, i) => [r.id, i]));
     const minSamples = Number(cfg?.routing?.minSamples) || 5;
     routes = [...routes].sort((a, b) => {
+      const hopDiff = (tierBucket.get(a.id) ?? 0) - (tierBucket.get(b.id) ?? 0);
+      if (hopDiff !== 0) return hopDiff;
       const sa = adaptiveScores[a.id];
       const sb = adaptiveScores[b.id];
       const ea = sa && sa.eligible && sa.samples >= minSamples;
@@ -385,6 +434,18 @@ export function selectRoutes(cfg, {
       }
       return (indexMap.get(a.id) ?? 0) - (indexMap.get(b.id) ?? 0);
     });
+  }
+
+  // O-6: Non-destructively demote routes whose singleton engine is currently at capacity (e.g. 1-slot freebuff).
+  if (activeLocks && typeof activeLocks === 'object' && !strict && !preferredModel) {
+    const free = [];
+    const busy = [];
+    for (const r of routes) {
+      const eng = r.type === 'acp' ? (r.engine || 'commandcode') : null;
+      if (eng && activeLocks[eng]) busy.push(r);
+      else free.push(r);
+    }
+    if (free.length) routes = [...free, ...busy];
   }
 
   if (allowEdits && mode === 'auto' && !preferredModel) {

@@ -235,6 +235,19 @@ export function getCachedExternalBalances() {
   return null;
 }
 
+export function getStaleOrCachedExternalBalances() {
+  if (!balanceCache.data) return { data: null, stale: true };
+  const stale = Date.now() - balanceCache.fetchedAt >= BALANCE_CACHE_TTL_MS;
+  return { data: { ...balanceCache.data, cached: true, stale }, stale };
+}
+
+// DeepSeek off-peak window: 16:30–00:30 UTC (50% discount on DeepSeek V4.1 Flash).
+export function isDeepSeekOffPeakUtc(tsMs = Date.now()) {
+  const d = new Date(tsMs);
+  const mins = d.getUTCHours() * 60 + d.getUTCMinutes();
+  return mins >= (16 * 60 + 30) || mins < 30;
+}
+
 export function computeExhaustedProviders(balances, guardrails = null) {
   const out = {};
   const ds = balances?.providers?.deepseek;
@@ -480,24 +493,32 @@ export function recordUsageEvent(ev = {}, { ledgerPath = getLedgerPath(), skipCo
   return entry;
 }
 
-export function computeAdaptiveRouteScores({ ledgerPath = getLedgerPath(), gamma = 0.85, minSamples = 5, windowDays = 14, now = Date.now() } = {}) {
+export function computeAdaptiveRouteScores({ ledgerPath = getLedgerPath(), gamma = 0.85, minSamples = 5, windowDays = 14, kind = null, now = Date.now() } = {}) {
   const cutoff = now - windowDays * 24 * 3600 * 1000;
   const g = Math.min(0.99, Math.max(0.1, Number(gamma) || 0.85));
-  const byRoute = new Map();
+  const byRouteAll = new Map();
+  const byRouteKind = new Map();
   for (const ev of readLedgerEntries(ledgerPath)) {
     if (!ev?.routeId || ev.routeId === 'unknown') continue;
     const tsMs = Date.parse(ev.ts || '');
     if (!Number.isFinite(tsMs) || tsMs < cutoff || tsMs > now) continue;
-    if (!byRoute.has(ev.routeId)) byRoute.set(ev.routeId, []);
-    byRoute.get(ev.routeId).push({ tsMs, ev });
+    if (!byRouteAll.has(ev.routeId)) byRouteAll.set(ev.routeId, []);
+    byRouteAll.get(ev.routeId).push({ tsMs, ev });
+    if (kind && ev.kind === kind) {
+      if (!byRouteKind.has(ev.routeId)) byRouteKind.set(ev.routeId, []);
+      byRouteKind.get(ev.routeId).push({ tsMs, ev });
+    }
   }
   const out = {};
-  for (const [routeId, items] of byRoute) {
+  for (const [routeId, allItems] of byRouteAll) {
+    const kindItems = kind ? (byRouteKind.get(routeId) || []) : [];
+    const items = kindItems.length >= minSamples ? kindItems : allItems;
     items.sort((a, b) => a.tsMs - b.tsMs);
     let ewmaOk = 0.5;
     let ewmaLatencyMs = 15000;
     let ewmaW1 = 1.0;
     let samples = 0;
+    let lastBillingMode = 'credits';
     for (const { ev } of items) {
       samples++;
       const okVal = ev.status === 'ok' ? 1 : 0;
@@ -507,9 +528,11 @@ export function computeAdaptiveRouteScores({ ledgerPath = getLedgerPath(), gamma
       if (typeof ev.w1Passed === 'boolean') {
         ewmaW1 = g * ewmaW1 + (1 - g) * (ev.w1Passed ? 1 : 0);
       }
+      if (ev.billingMode) lastBillingMode = ev.billingMode;
     }
     const latencyFactor = 1 / (1 + ewmaLatencyMs / 60_000);
-    const score = Number((0.65 * ewmaOk + 0.25 * latencyFactor + 0.10 * ewmaW1).toFixed(4));
+    const costPenalty = lastBillingMode === 'free' ? 0 : (lastBillingMode === 'paid' && routeId.includes('deepseek') && isDeepSeekOffPeakUtc(now) ? 0.02 : (lastBillingMode === 'paid' ? 0.05 : 0.04));
+    const score = Number(Math.max(0, 0.65 * ewmaOk + 0.25 * latencyFactor + 0.10 * ewmaW1 - costPenalty).toFixed(4));
     out[routeId] = {
       samples,
       eligible: samples >= minSamples,
@@ -959,7 +982,10 @@ export function computeMonthlyBudgetStatus(cfg, { family = 'gemini', ledgerPath 
     if (!belongs(ev)) continue;
     calls++;
     if (ev.tokensEstimated) hasEstimatedEntries = true;
-    const price = pricing[ev.model] || def;
+    const basePrice = pricing[ev.model] || def;
+    const peakMap = bCfg.peakPricingPer1M || null;
+    const usePeak = famLc === 'deepseek' && peakMap && !isDeepSeekOffPeakUtc(tsMs);
+    const price = usePeak ? (peakMap[ev.model] || peakMap._default || basePrice) : basePrice;
     const inputTokens = Number(ev.inputTokens) || 0;
     const cachedTokens = Math.min(Number(ev.cachedTokens) || 0, inputTokens);
     const nonCachedInput = Math.max(0, inputTokens - cachedTokens);

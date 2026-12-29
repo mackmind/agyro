@@ -9,9 +9,9 @@ import { loadConfig, saveConfig, selectRoutes, TIER_NAMES, routeFamily, isProtec
 import { runAcp, resumeAcpSession, cancelPausedSession, shutdownAllSessions, pausedSessions, probeAcpHandshake, PERMISSION_POLICIES } from './acp-client.mjs';
 import { callRest, callRestHedged } from './rest-client.mjs';
 import { recallSharedMemory, MEMORY_CAPTURE_INSTRUCTIONS, extractMemoryCandidates, dedupCandidates, rememberApprovedCandidates, resolveMnemonBin } from './memory-bridge.mjs';
-import { runQualityGate, getChangedFiles } from './quality-gate.mjs';
+import { runQualityGateAsync, getChangedFiles } from './quality-gate.mjs';
 import { runDiffReview } from './diff-reviewer.mjs';
-import { recordUsageEvent, readUsageSummary, readLedgerEntries, fetchExternalBalances, getCachedExternalBalances, computeExhaustedProviders, formatUsageMarkdown, estimateTokens, getAllCooldowns, clearRouteCooldown, clearAllCooldowns, computeMonthlyBudgetStatus, computeAllMonthlyCosts, computeRouteHealthMap, parseResetDelaySec, getCircuitBreakerSnapshot, computeAdaptiveRouteScores, rotateLedgerIfNeeded } from './usage-tracker.mjs';
+import { recordUsageEvent, readUsageSummary, readLedgerEntries, fetchExternalBalances, getCachedExternalBalances, getStaleOrCachedExternalBalances, computeExhaustedProviders, formatUsageMarkdown, estimateTokens, getAllCooldowns, clearRouteCooldown, clearAllCooldowns, computeMonthlyBudgetStatus, computeAllMonthlyCosts, computeRouteHealthMap, parseResetDelaySec, getCircuitBreakerSnapshot, getCircuitBreakerStore, computeAdaptiveRouteScores, rotateLedgerIfNeeded } from './usage-tracker.mjs';
 import { MCP_PROFILES, DEFAULT_MCP_CANONICAL_PATH as MCP_CANONICAL_PATH, CREATIVE_MCP_HINT, FAST_MCP_HINT, buildMcpServersForProfile } from './mcp-profiles.mjs';
 import { CONTEXT_MODES, normalizeContextMode, compressHandoffContext, hasLargeContextFiles } from './context-pack.mjs';
 import { computePlanGuardrailsStatus, detectOptionalServices } from './plan-guardrails.mjs';
@@ -21,6 +21,11 @@ import { classifyTaskComplexity } from './task-classifier.mjs';
 import { createIsolatedWorktree, extractWorktreePatch, applyWorktreePatch, removeIsolatedWorktree, rollbackFromSnapshot } from './worktree-manager.mjs';
 import { makeCacheKey, sharedResponseCache } from './response-cache.mjs';
 import { newTraceId, newSpanId } from './otel-exporter.mjs';
+import { acquireEngineLease, getBusyEnginesSnapshot, getActiveLeasesSnapshot } from './engine-lease.mjs';
+import { REST_PATCH_INSTRUCTIONS, parsePatchBlocks, applyPatchBlocks } from './patch-applier.mjs';
+import { runWorktreeTournament } from './tournament-runner.mjs';
+import { inferTaskContext, computeBanditScores } from './bandit-router.mjs';
+import { runVerifyCommand } from './verify-runner.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const execFileAsync = promisify(execFile);
@@ -35,12 +40,16 @@ const AGYRO_ICONS = [{ src: AGYRO_ICON_DATA_URI, mimeType: 'image/svg+xml', size
 const log = (...a) => process.stderr.write('[router] ' + redactSecrets(a.join(' '), [...KNOWN_SECRETS]) + '\n');
 const KNOWN_SECRETS = new Set();
 
-// Shared safety boundaries prompt (fail-open: the router must work when the file is absent).
+// Shared safety boundaries prompt & deterministic predicates (fail-open).
 let SAFETY_BOUNDARIES_PROMPT = '';
+let safetyDecideFileTool = null;
+let safetyDecideCommand = null;
 try {
   const agentsDir = process.env.AGYRO_AGENTS_DIR || process.env.SMART_ROUTER_AGENTS_DIR || path.join(os.homedir(), '.agents');
   const safetyRules = await import(pathToFileURL(path.join(agentsDir, 'tools', 'safety-rules.mjs')).href);
   if (typeof safetyRules.SAFETY_BOUNDARIES_PROMPT === 'string') SAFETY_BOUNDARIES_PROMPT = safetyRules.SAFETY_BOUNDARIES_PROMPT;
+  if (typeof safetyRules.decideFileTool === 'function') safetyDecideFileTool = safetyRules.decideFileTool;
+  if (typeof safetyRules.decideCommand === 'function') safetyDecideCommand = safetyRules.decideCommand;
 } catch { /* safety-rules.mjs not available on this host */ }
 const MAX_KNOWN_SECRETS = 200;
 function registerKnownSecrets(list) {
@@ -50,10 +59,31 @@ function registerKnownSecrets(list) {
   }
 }
 
-const activeTasks = new Map(); // taskId -> { id, routeId, engine, model, label, startedAt, taskPreview }
+const activeTasks = new Map(); // taskId -> { id, routeId, engine, model, label, startedAt, taskPreview, callerTag }
 const inFlightRequests = new Map(); // rpcIdStr -> { abortController, taskId, startedAt, status }
-const asyncTasks = new Map(); // taskId -> { id, status, startedAt, finishedAt, result, error, abortController }
+const asyncTasks = new Map(); // taskId -> { id, status, startedAt, finishedAt, finishedAtMs, result, error, abortController }
 const pausedMeta = new Map(); // sessionId -> resume context + expiresAtMs
+const resourceSubscriptions = new Set(); // subscribed MCP resource URIs
+
+function notifyResourceUpdated(uri) {
+  if (!resourceSubscriptions.has(uri)) return;
+  try {
+    write({ jsonrpc: '2.0', method: 'notifications/resources/updated', params: { uri } });
+  } catch { /* non-fatal */ }
+}
+
+function buildCompactBoardCard({ routeId, family, callerTag = null, changedFiles = [], w1Passed = null, w2BlockingCount = null, snapshotRef = null }) {
+  const w1 = w1Passed === true ? 'PASS' : (w1Passed === false ? 'FAIL' : 'SKIP');
+  const w2 = w2BlockingCount == null ? 'SKIP' : (w2BlockingCount === 0 ? 'NO_ISSUES' : `${w2BlockingCount} blocking`);
+  const files = changedFiles?.length ? changedFiles.slice(0, 5).join(', ') + (changedFiles.length > 5 ? ` +${changedFiles.length - 5}` : '') : 'none';
+  return [
+    `**agyro card**${callerTag ? ` (${callerTag})` : ''}`,
+    `- Route: \`${routeId}\` (family: \`${family || 'unknown'}\`)`,
+    `- Files: ${files}`,
+    `- W1 Gate: ${w1} · W2 Review: ${w2}`,
+    `- Snapshot: ${snapshotRef ? `\`${snapshotRef}\`` : 'none'}`,
+  ].join('\n');
+}
 
 function emitProgress(progressToken, progress, total, message) {
   if (progressToken === undefined || progressToken === null) return;
@@ -71,12 +101,25 @@ function emitProgress(progressToken, progress, total, message) {
   } catch { /* non-fatal */ }
 }
 const PAUSED_META_TTL_MS = 15 * 60 * 1000;
+const ASYNC_TASK_TTL_MS = 30 * 60 * 1000;
+const MAX_ASYNC_TASKS = 100;
 const pausedMetaSweep = setInterval(() => {
   const now = Date.now();
   for (const [sid, meta] of pausedMeta) {
     if (meta.expiresAtMs && meta.expiresAtMs < now) {
       pausedMeta.delete(sid);
       cancelPausedSession(sid);
+    }
+  }
+  for (const [tid, rec] of asyncTasks) {
+    if (rec.status !== 'running' && rec.finishedAtMs && now - rec.finishedAtMs > ASYNC_TASK_TTL_MS) {
+      asyncTasks.delete(tid);
+    }
+  }
+  if (asyncTasks.size > MAX_ASYNC_TASKS) {
+    const finished = [...asyncTasks.entries()].filter(([, r]) => r.status !== 'running').sort((a, b) => (a[1].finishedAtMs || 0) - (b[1].finishedAtMs || 0));
+    while (asyncTasks.size > MAX_ASYNC_TASKS && finished.length) {
+      asyncTasks.delete(finished.shift()[0]);
     }
   }
 }, 60000);
@@ -103,9 +146,33 @@ const TOOLS = [
   {
     name: 'delegate_smart_task',
     description:
-      'Deleguj zadanie kodowania do taniego zewnętrznego agenta (agyro v3.0: tier-aware adaptive EWMA + 3-state circuit breaker + opcjonalny worktree isolation + automatyczny Bugbot W1+W2). ' +
+      'Deleguj zadanie kodowania do taniego zewnętrznego agenta (agyro v3.2: tier-scoped adaptive/bandit routing + 3-state circuit breaker + engine slot leasing + worktree isolation/tournament + Fast-Apply REST patches + Bugbot W1+W2 + session reuse). ' +
       `Jeśli wynik zaczyna się od "${MARKER}", NIE zgaduj: podejmij decyzję i wywołaj to narzędzie ponownie z resume_session_id + decision_reply. ` +
-      'Call get_router_capabilities once per session to see live healthy routes, plan-limit headroom, and optimal tier/tool recommendations. Health-aware pre-flight filtering automatically skips unset keys, missing CLIs, open circuit-breaker pools, and degraded routes.',
+      'Call get_router_capabilities once per session to see live healthy routes, plan-limit headroom, and optimal tier/tool recommendations.',
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+    outputSchema: {
+      type: 'object',
+      properties: {
+        ok: { type: 'boolean' },
+        routeId: { type: 'string' },
+        engine: { type: 'string' },
+        model: { type: 'string' },
+        family: { type: 'string' },
+        tier: { type: 'string' },
+        text: { type: 'string' },
+        changedFiles: { type: 'array', items: { type: 'string' } },
+        w1Passed: { type: ['boolean', 'null'] },
+        w2BlockingCount: { type: ['number', 'null'] },
+        snapshotRef: { type: ['string', 'null'] },
+        patch: { type: ['string', 'null'] },
+        boardCard: { type: ['string', 'null'] },
+        needsDecision: { type: 'boolean' },
+        sessionId: { type: ['string', 'null'] },
+        task_id: { type: 'string' },
+        status: { type: 'string' },
+        applyFailed: { type: 'boolean' },
+      },
+    },
     inputSchema: {
       type: 'object',
       properties: {
@@ -120,7 +187,12 @@ const TOOLS = [
         memory_mode: { type: 'string', enum: ['read_auto', 'read_only', 'off'], description: 'Wspólna pamięć mnemon: read_auto (recall + bramkowany auto-zapis bez AGY), read_only, off. Domyślnie read_auto.' },
         bugbot_mode: { type: 'string', enum: ['auto', 'gate_only', 'off'], description: 'Automatyczna weryfikacja Bugbot W1+W2 wewnątrz routera: auto (W1+W2+auto-fix), gate_only (tylko W1), off. Dotyczy wyłącznie tras ACP z allow_edits=true w repo git (trasy REST są tekstowe / read-only).' },
         max_fix_rounds: { type: 'number', description: 'Maksymalna liczba automatycznych rund naprawczych W1/W2 (domyślnie 2).' },
-        mode: { type: 'string', enum: ['auto', 'acp_only', 'rest_only'], description: 'Domyślnie auto.' },
+        mode: { type: 'string', enum: ['auto', 'acp_only', 'rest_only', 'tournament'], description: 'Domyślnie auto; tournament uruchamia Best-of-N w izolowanych worktree z różnych rodzin modeli.' },
+        tournament_candidates: { type: 'number', description: 'Liczba równoległych kandydatów w mode=tournament (domyślnie 2, max 3).' },
+        rest_apply_edits: { type: 'boolean', description: 'Gdy true, trasy REST generują bloki SEARCH/REPLACE aplikowane bezpiecznie na dysku i weryfikowane przez Bugbot W1+W2.' },
+        response_format: { type: 'string', enum: ['markdown', 'json'], description: 'Format odpowiedzi: markdown (domyślny) lub json (strukturalny dla run_workflow).' },
+        compact_board_card: { type: 'boolean', description: 'Gdy true, dodaje 5-liniową kartę statusu dla Swarm Board (Alt+S).' },
+        caller_tag: { type: 'string', description: 'Opcjonalny tag wywołującego (np. nazwa workera /swarm lub kroku workflow).' },
         strict_model: { type: 'boolean', description: 'Tylko trasy pasujące do preferred_model (bez fallbacku).' },
         allow_edits: { type: 'boolean', description: 'Czy agent ACP może edytować pliki (domyślnie true). REST zwraca tylko kod/tekst.' },
         allow_protected_paths: { type: 'boolean', description: 'Zezwól na zapis w skonfigurowanych chronionych katalogach (blockedWritePaths / SAFETY_READONLY_DIRS) (tylko po zgodzie użytkownika).' },
@@ -138,7 +210,7 @@ const TOOLS = [
         mcp_profile: { type: 'string', enum: MCP_PROFILES, default: 'auto', description: 'Profil serwerów MCP przekazywanych trasom ACP: auto (automatycznie dołącza creative: artcraft+forma przy zadaniach graficznych/medialnych/PDF/biurowych/3D, mnemon na advanced, oraz fast przy dużych plikach na coder/advanced), none (bez MCP), core/lsp/rich/research/creative/rust/go/fast (z ~/.agents/mcp.canonical.json). Domyślnie auto.' },
         file_context_mode: { type: 'string', enum: CONTEXT_MODES, default: 'auto', description: 'Kompresja kontekstu plików dla tras REST i ACP: auto (próg wg tieru + outline dużych plików + zawężanie po context_length), full (surowe pliki), compact (kompaktowe białe znaki/base64), outline (sygnatury z @L), off (wyłączona). Domyślnie auto.' },
         pre_snapshot: { type: 'boolean', description: 'Domyślnie true przy allow_edits=true w repo git: 0-tokenowy snapshot refs/ przed edycją ACP (fail-open, bez wpływu na HEAD).' },
-        isolation: { type: 'string', enum: ['none', 'worktree'], description: 'Opcjonalna izolacja edycji ACP w tymczasowym git worktree (domyślnie none).' },
+        isolation: { type: 'string', enum: ['none', 'worktree', 'worktree_patch'], description: 'Opcjonalna izolacja edycji ACP w tymczasowym git worktree: none, worktree (aplikuje patch), worktree_patch (zwraca diff bez zapisu do cwd).' },
         rollback_on_fail: { type: 'boolean', description: 'Jeśli true i utworzono pre-edit snapshot, przywróć drzewo robocze gdy uruchomienie zakończy się błędem.' },
         verify_command: { type: 'string', description: 'Opcjonalne polecenie weryfikacji po zakończeniu edycji.' },
         acceptance_criteria: { type: 'string', description: 'Opcjonalne kryteria akceptacji przekazywane do agenta i Bugbot W2.' },
@@ -150,6 +222,7 @@ const TOOLS = [
   {
     name: 'get_task_status',
     description: 'Sprawdź status asynchronicznego zadania uruchomionego przez delegate_smart_task(async=true).',
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     inputSchema: {
       type: 'object',
       required: ['task_id'],
@@ -161,6 +234,7 @@ const TOOLS = [
   {
     name: 'cancel_task',
     description: 'Anuluj aktywne zadanie asynchroniczne (wysyła AbortSignal i zamyka proces potomny ACP/REST).',
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     inputSchema: {
       type: 'object',
       required: ['task_id'],
@@ -172,7 +246,8 @@ const TOOLS = [
   {
     name: 'list_router_models',
     description: 'Pokaż trasy z models.json: włączone/wyłączone, dostępność kluczy (tylko true/false) i lokalnych usług.',
-    inputSchema: { type: 'object', properties: {} },
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    inputSchema: { type: 'object', properties: { include_ui_state: { type: 'boolean', description: 'Dołącz pełny stan GUI w structuredContent (domyślnie false dla oszczędności kontekstu).' } } },
     _meta: { ui: { resourceUri: APP_URI } },
   },
   {
@@ -197,7 +272,8 @@ const TOOLS = [
   },
   {
     name: 'run_quality_gate',
-    description: 'Warstwa 1 (0 tokenów): deterministyczna bramka jakości — Secret Gate (gitleaks + regex) -> lint/typecheck zmienionych plików (ruff, pyright, biome/eslint, PSScriptAnalyzer, shellcheck) -> szybkie testy targetowane.',
+    description: 'Warstwa 1 (0 tokenów): deterministyczna bramka jakości — Secret Gate (gitleaks + regex) -> lint/typecheck zmienionych plików (ruff, pyright, biome/eslint, PSScriptAnalyzer, shellcheck, rust, go) -> szybkie testy targetowane.',
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     inputSchema: {
       type: 'object',
       properties: {
@@ -210,27 +286,31 @@ const TOOLS = [
   },
   {
     name: 'review_diff',
-    description: 'Warstwa 2 (0 tokenów Google): tani cross-model Bugbot review na git diff -U8 z obowiązkowym Secret Gate i wykluczeniem rodziny autora.',
+    description: 'Warstwa 2 (0 tokenów Google): tani cross-model Bugbot review na git diff -U8 z obowiązkowym Secret Gate i wykluczeniem rodziny autora. Tryb adversarial uruchamia równolegle 2 różne rodziny modeli (Red-Team dla /boost i /teamwork).',
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: false, openWorldHint: true },
     inputSchema: {
       type: 'object',
       properties: {
         working_directory: { type: 'string', description: 'Katalog repozytorium.' },
         base_ref: { type: 'string', description: 'Opcjonalny ref git.' },
         intent: { type: 'string', description: 'Krótki opis celu zmiany / specyfikacji.' },
-        exclude_family: { type: 'string', description: 'Rodzina modelu autora do wykluczenia (np. deepseek, glm).' },
+        exclude_family: { type: 'string', description: 'Rodzina modelu autora do wykluczenia (np. deepseek, glm, gemini).' },
         preferred_model: { type: 'string', description: 'Opcjonalny preferowany model recenzenta.' },
         confidential_only: { type: 'boolean', description: 'Wyklucz modele stealth/logs_data.' },
+        review_mode: { type: 'string', enum: ['standard', 'adversarial'], description: 'standard (domyślny) lub adversarial (2 równoległe rodziny Red-Team).' },
       },
     },
   },
   {
     name: 'get_router_usage',
     description: 'Zunifikowany raport zużycia i limitów Smart Hybrid Router (wywołania, tokeny, cooldowny, zaoszczędzone tury AGY + opcjonalnie oficjalne salda OpenRouter/DeepSeek/SiliconFlow/OpenCode).',
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     inputSchema: {
       type: 'object',
       properties: {
         period: { type: 'string', enum: ['today', '7d', '30d', 'all'], description: 'Okres raportu (domyślnie 7d).' },
         refresh_balances: { type: 'boolean', description: 'Czy odpytać oficjalne API sald i opencode stats (domyślnie false, cache 5 min).' },
+        include_ui_state: { type: 'boolean', description: 'Dołącz pełny stan GUI w structuredContent (domyślnie false).' },
       },
     },
     _meta: { ui: { resourceUri: APP_URI } },
@@ -254,7 +334,8 @@ const TOOLS = [
       type: 'object',
       required: ['action'],
       properties: {
-        action: { type: 'string', enum: ['refresh', 'toggle', 'move', 'set_primary', 'add_route', 'remove_route', 'test_route', 'test_active', 'update_route', 'tier_move', 'tier_primary', 'tier_assign', 'tier_remove', 'tier_fallback', 'get_usage', 'clear_cooldown', 'set_permission_policy'] },
+        action: { type: 'string', enum: ['refresh', 'toggle', 'move', 'set_primary', 'add_route', 'remove_route', 'test_route', 'test_active', 'update_route', 'tier_move', 'tier_primary', 'tier_assign', 'tier_remove', 'tier_fallback', 'get_usage', 'clear_cooldown', 'set_permission_policy', 'set_routing_strategy'] },
+        strategy: { type: 'string', enum: ['bandit', 'adaptive', 'static'] },
         id: { type: 'string' },
         kind: { type: 'string' },
         tier: { type: 'string' },
@@ -275,6 +356,7 @@ const TOOLS = [
     name: 'get_router_capabilities',
     description:
       'Returns live operational capabilities of agyro: healthy ready routes per tier, cooldowns, plan-limit headroom (Google Pro credits, Gemini CLI 24h cap, Colab Pro CCU cap), optional Pro lanes (batch/cache/CLI/colab), and recommended workload routing matrix. Call once per session before delegating to choose the optimal route autonomously.',
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     inputSchema: { type: 'object', properties: {} },
   },
   {
@@ -551,27 +633,41 @@ async function delegate(args, { abortController = null, progressToken = null, ex
       const dur = Date.now() - (meta.startedAt || Date.now());
       recordUsageEvent({
         kind: 'delegate', routeId: meta.route.id, engine: meta.engineName, model: meta.route.model,
+        family: routeFamily(meta.route),
         tier: meta.effectiveTier, status: 'error', durationMs: dur,
         reasonType: r.reasonType || 'error', limitKind: r.limitKind || null,
         inputTokens: 0, outputTokens: estimateTokens(r.partialText || ''), tokensEstimated: true,
+        traceId: meta.traceId || traceId, spanId: newSpanId(), parentSpanId: meta.rootSpanId || rootSpanId,
+        callerTag: meta.callerTag || null,
       });
     }
     if (r.status === 'ok' && meta) {
       const dur = Date.now() - (meta.startedAt || Date.now());
+      const resSpanId = newSpanId();
       recordUsageEvent({
         kind: 'delegate', routeId: meta.route.id, engine: meta.engineName, model: meta.route.model,
+        family: routeFamily(meta.route),
         tier: meta.effectiveTier, status: 'ok', durationMs: dur,
         inputTokens: r.usageUsed || estimateTokens(meta.intent || ''), outputTokens: estimateTokens(r.text), tokensEstimated: !r.usageUsed,
+        traceId: meta.traceId || traceId, spanId: resSpanId, parentSpanId: meta.rootSpanId || rootSpanId,
+        callerTag: meta.callerTag || null,
       });
       recentRuns.unshift({
         routeId: meta.route.id, engine: meta.engineName, model: meta.route.model, label: meta.route.label || meta.route.id,
         status: 'ok', durationMs: dur, finishedAt: new Date().toISOString(), taskPreview: meta.taskPreview || '(resumed)',
         appliedEffort: r.appliedEffort || null, appliedContextWindow: r.appliedContextWindow || null,
-        reasonType: null, limitKind: null, progressPath: meta.progressPath || null,
+        reasonType: null, limitKind: null, progressPath: meta.progressPath || null, callerTag: meta.callerTag || null,
       });
       if (recentRuns.length > 8) recentRuns.length = 8;
-      const post = await runPostCompletionPipeline({ ...meta, rawText: r.text });
-      return text(header(meta.route, [], r, meta.progressPath) + post.text);
+      const post = await runPostCompletionPipeline({ ...meta, rawText: r.text, traceId: meta.traceId || traceId, parentSpanId: resSpanId });
+      const md = header(meta.route, [], r, meta.progressPath) + post.text;
+      return withState(md, {
+        ok: true, routeId: meta.route.id, engine: meta.engineName, model: meta.route.model,
+        family: routeFamily(meta.route), tier: meta.effectiveTier, text: md,
+        changedFiles: post.changedFiles || [], w1Passed: post.w1Passed ?? null,
+        w2BlockingCount: post.w2BlockingCount ?? null, snapshotRef: meta.snapshotRef || null,
+        patch: null, boardCard: null,
+      });
     }
     return formatAcp(r, meta?.route || { id: 'resumed-session', label: 'sesja wznowiona' });
   }
@@ -590,6 +686,10 @@ async function delegate(args, { abortController = null, progressToken = null, ex
     ...rawFiles.filter((p) => isImagePath(p)),
   ];
 
+  const goalMode = args.goal_mode === true;
+  const callerTag = args.caller_tag ? String(args.caller_tag).trim().slice(0, 48) : null;
+  const responseFormat = args.response_format === 'json' ? 'json' : 'markdown';
+  const compactBoardCard = args.compact_board_card === true;
   const requestedTier = args.tier || (imagePaths.length ? 'multimodal' : 'auto');
   let classification = null;
   if (requestedTier === 'auto' && !imagePaths.length) {
@@ -597,21 +697,37 @@ async function delegate(args, { abortController = null, progressToken = null, ex
       taskDescription: args.task_description,
       filePaths,
       imagePaths,
+      cwd,
+      allowEdits,
+      goalMode,
     });
   }
   const effectiveTier = requestedTier === 'auto'
     ? (classification?.suggestedTier || 'auto')
     : requestedTier;
   const activeCooldowns = getAllCooldowns();
+  const cbStore = getCircuitBreakerStore();
   const cbSnapshot = getCircuitBreakerSnapshot();
   const enginesAvailable = computeEnginesAvailable(cfg);
   const externalBalances = await fetchBalancesNonBlocking();
   const guardrails = computePlanGuardrailsStatus(cfg, { externalBalances });
   const exhaustedProviders = computeExhaustedProviders(externalBalances, guardrails);
+  const routingStrategy = cfg.routing?.strategy || 'adaptive';
   const adaptiveScores = computeAdaptiveRouteScores({
     gamma: cfg.routing?.gamma ?? 0.85,
     minSamples: cfg.routing?.minSamples ?? 5,
+    kind: 'delegate',
   });
+  const taskCtx = inferTaskContext({ filePaths, kind: 'delegate' });
+  const banditScores = routingStrategy === 'bandit'
+    ? computeBanditScores({
+      entries: readLedgerEntries(),
+      langFamily: taskCtx.langFamily,
+      kind: taskCtx.kind,
+      gamma: cfg.routing?.banditGamma ?? 0.92,
+    })
+    : null;
+  const activeLocks = getBusyEnginesSnapshot({ engineCaps: cfg.engineLimits || {} });
   const preflightOpts = {
     healthStats: computeRouteHealthMap(),
     checkKeys: true,
@@ -619,8 +735,10 @@ async function delegate(args, { abortController = null, progressToken = null, ex
     exhaustedProviders,
     circuitBreakerSnapshot: cbSnapshot,
     adaptiveScores,
-    allowEdits,
-    routingStrategy: cfg.routing?.strategy || 'adaptive',
+    banditScores,
+    activeLocks,
+    allowEdits: allowEdits && args.rest_apply_edits !== true,
+    routingStrategy,
   };
   const routesWithoutCooldown = selectRoutes(cfg, {
     preferredModel: args.preferred_model,
@@ -665,7 +783,6 @@ async function delegate(args, { abortController = null, progressToken = null, ex
     .filter((r) => activeCooldowns[r.id] && !routes.includes(r))
     .map((r) => `${r.id}(${activeCooldowns[r.id].kind})`);
 
-  const goalMode = args.goal_mode === true;
   const goalTimeoutMs = goalMode ? (args.goal_timeout_ms === 0 ? 0 : (Number(args.goal_timeout_ms) > 0 ? Number(args.goal_timeout_ms) : 1800000)) : null;
   const memoryMode = args.memory_mode || 'read_auto';
   const mcpProfile = MCP_PROFILES.includes(args.mcp_profile) ? args.mcp_profile : 'auto';
@@ -696,8 +813,9 @@ async function delegate(args, { abortController = null, progressToken = null, ex
   const registerActive = (route, engine, startedAtMs) => {
     activeTasks.set(taskId, {
       id: taskId, routeId: route.id, engine, model: route.model, label: route.label || route.id,
-      startedAt: new Date(startedAtMs).toISOString(), taskPreview, note: null,
+      startedAt: new Date(startedAtMs).toISOString(), taskPreview, note: null, callerTag,
     });
+    notifyResourceUpdated(CAPABILITIES_URI);
   };
 
   // Live status for the GUI banner (rate-limit retry, handoff in progress).
@@ -715,19 +833,70 @@ async function delegate(args, { abortController = null, progressToken = null, ex
   let handoffContext = null;
 
   // One shadow snapshot before any ACP edit route can touch the working tree.
+  const isolationMode = args.isolation === 'worktree_patch' ? 'worktree_patch' : (args.isolation === 'worktree' ? 'worktree' : 'none');
+  const wantWorktree = allowEdits && isolationMode !== 'none' && routes.some((r) => r.type === 'acp' || args.rest_apply_edits === true);
   let snapshotRef = null;
   let worktreeInfo = null;
   let effectiveCwd = cwd;
-  if (allowEdits && args.pre_snapshot !== false && routes.some((r) => r.type === 'acp')) {
+  if (allowEdits && args.pre_snapshot !== false && (routes.some((r) => r.type === 'acp') || args.rest_apply_edits === true)) {
     snapshotRef = await createPreEditSnapshot(cwd, slugify(args.task_description));
     if (snapshotRef) appendProgressSafe(progressPath, `- [${stamp()}] SNAPSHOT ${snapshotRef} (pre-edit, 0 tokenów)`, secrets);
   }
-  if (allowEdits && args.isolation === 'worktree' && routes.some((r) => r.type === 'acp')) {
-    const wt = await createIsolatedWorktree(cwd, slugify(args.task_description));
-    if (wt?.ok && wt.path) {
+
+  // SOTA-2: Competitive Best-of-N Worktree Tournament across distinct model families.
+  if (args.mode === 'tournament' && allowEdits) {
+    const tRes = await runWorktreeTournament({
+      cfg, cwd, routes,
+      maxCandidates: args.tournament_candidates || 2,
+      snapshotRef, task, intent: String(args.task_description || '').slice(0, 400),
+      filePaths, imagePaths, allowProtected: args.allow_protected_paths === true,
+      verifyCommand: args.verify_command || null, decideCommandFn: safetyDecideCommand,
+      secretValues: secrets, cooldowns: activeCooldowns, confidentialOnly: args.confidential_only === true,
+      applyWinner: isolationMode !== 'worktree_patch',
+      runCandidateFn: async ({ route: candRoute, worktreeDir, engineCfg, engineName }) => {
+        if (candRoute.type === 'acp') {
+          const lease = acquireEngineLease(engineName, { taskId: `${taskId}-t-${candRoute.id}`, cap: cfg.engineLimits?.[engineName] });
+          try {
+            const r = await runAcp({
+              route: candRoute, acpCfg: engineCfg, task, cwd: worktreeDir,
+              allowEdits: true, allowProtected: args.allow_protected_paths === true,
+              filePaths, imagePaths, reasoningEffort: args.reasoning_effort || candRoute.defaultEffort || 'max',
+              contextWindow: args.context_window || candRoute.defaultContextWindow || 'max',
+              stallTimeoutMs, extraSecrets: secrets, permissionPolicy: resolvePermissionPolicy(cfg, effectiveTier),
+              progressPath, fileContextMode, tier: effectiveTier, engineName, externalSignal: effectiveAbort.signal,
+            });
+            return { ok: r.status === 'ok', text: r.text, error: r.error };
+          } finally { lease.release(); }
+        }
+        const restRes = await callRest({
+          route: candRoute, task: task + REST_PATCH_INSTRUCTIONS, cwd: worktreeDir,
+          filePaths, imagePaths, reasoningEffort: args.reasoning_effort || candRoute.defaultEffort || 'high',
+          maxFileChars, stallTimeoutMs, fileContextMode, tier: effectiveTier, externalSignal: effectiveAbort.signal,
+        });
+        if (!restRes.ok) return { ok: false, error: restRes.reason };
+        const blocks = parsePatchBlocks(restRes.text);
+        if (!blocks.length) return { ok: false, error: 'no SEARCH/REPLACE blocks returned' };
+        const applied = applyPatchBlocks({ blocks, cwd: worktreeDir, allowProtected: args.allow_protected_paths === true, blockedWritePaths: cfg.acp?.blockedWritePaths || [], decideFileToolFn: safetyDecideFileTool });
+        return { ok: applied.ok, text: restRes.text, error: applied.ok ? null : `patch failed: ${applied.failedBlocks.map((b) => b.reason).join('; ')}` };
+      },
+    });
+    if (tRes.ok && tRes.winner) {
+      const w = tRes.winner;
+      const card = buildCompactBoardCard({ routeId: w.route.id, family: w.family, callerTag, changedFiles: w.gate?.changedFiles || [], w1Passed: true, w2BlockingCount: 0, snapshotRef });
+      const mdOut = `### Tournament Winner: ${w.route.label || w.route.id} (family: ${w.family})\n- Judge: ${tRes.judgeNote}\n- Applied: ${tRes.applied}\n\n${compactBoardCard ? card + '\n\n' : ''}${w.text}`;
+      const payload = { ok: true, routeId: w.route.id, engine: w.route.engine || w.route.type, model: w.route.model, family: w.family, tier: effectiveTier, text: mdOut, changedFiles: w.gate?.changedFiles || [], w1Passed: true, w2BlockingCount: 0, snapshotRef, patch: isolationMode === 'worktree_patch' ? tRes.patch : null, boardCard: compactBoardCard ? card : null };
+      return withState(responseFormat === 'json' ? JSON.stringify(payload, null, 2) : mdOut, payload);
+    }
+    const failPayload = { ok: false, routeId: 'tournament', engine: 'tournament', model: 'multi', family: 'multi', tier: effectiveTier, text: tRes.reason || 'tournament failed', changedFiles: [], w1Passed: false, w2BlockingCount: null, snapshotRef, patch: null, boardCard: null };
+    return withState(responseFormat === 'json' ? JSON.stringify(failPayload, null, 2) : `Tournament nie powiódł się: ${tRes.reason}`, failPayload, true);
+  }
+
+  if (wantWorktree) {
+    const wt = await createIsolatedWorktree(cwd, slugify(args.task_description), { baseRef: snapshotRef || 'HEAD' });
+    if (wt?.ok && wt.worktreeDir) {
       worktreeInfo = wt;
-      effectiveCwd = wt.path;
-      appendProgressSafe(progressPath, `- [${stamp()}] WORKTREE ${wt.path} (isolated)`, secrets);
+      effectiveCwd = wt.worktreeDir;
+      appendProgressSafe(progressPath, `- [${stamp()}] WORKTREE ${wt.worktreeDir} (isolated, mode=${isolationMode})`, secrets);
     }
   }
 
@@ -756,11 +925,16 @@ async function delegate(args, { abortController = null, progressToken = null, ex
     }
     return entry;
   };
+  let activeLiveSession = null;
   try {
     for (const route of routes) {
       if (effectiveAbort.signal.aborted) {
         attempts.push('- [cancelled] żądanie anulowane przez klienta MCP');
         break;
+      }
+      if (!args.strict_model && !cbStore.acquireProbe(route)) {
+        attempts.push(`- ${route.id}: pominięto (CB probe in flight)`);
+        continue;
       }
       const effectiveRoute = goalMode ? { ...route, timeoutMs: goalTimeoutMs, goalTimeoutMs } : route;
       const routeEffort = args.reasoning_effort || route.defaultEffort || 'max';
@@ -771,16 +945,22 @@ async function delegate(args, { abortController = null, progressToken = null, ex
       }
       if (route.type === 'acp') {
         const engineName = route.engine || 'commandcode';
-        if (acpBrokenEngines.has(engineName)) { attempts.push(`- ${route.id}: pominięto (ACP ${engineName} niedostępne)`); continue; }
+        if (acpBrokenEngines.has(engineName)) { cbStore.releaseProbe(route); attempts.push(`- ${route.id}: pominięto (ACP ${engineName} niedostępne)`); continue; }
         const engineCfg = resolveAcpEngine(cfg, engineName);
-        if (!fs.existsSync(engineCfg.cliScript)) { acpBrokenEngines.add(engineName); attempts.push(`- ${route.id}: brak ${engineCfg.cliScript}`); continue; }
+        if (!fs.existsSync(engineCfg.cliScript)) { cbStore.releaseProbe(route); acpBrokenEngines.add(engineName); attempts.push(`- ${route.id}: brak ${engineCfg.cliScript}`); continue; }
+        const lease = acquireEngineLease(engineName, { taskId, cap: cfg.engineLimits?.[engineName] });
+        if (!lease.acquired && routes.some((x) => x.id !== route.id && (x.engine || 'commandcode') !== engineName)) {
+          cbStore.releaseProbe(route);
+          attempts.push(`- ${route.id}: pominięto (silnik ${engineName} zajęty — engine lease)`);
+          continue;
+        }
         log('try ACP', engineName, route.id);
         progressStep++;
         emitProgress(progressToken, progressStep, routes.length, `START ACP ${route.id} (${engineName})`);
         appendProgressSafe(progressPath, `- [${stamp()}] START ACP ${route.id} (${engineName} · ${route.model})`, secrets);
         const startedAt = Date.now();
         const spanId = newSpanId();
-        last = { routeId: route.id, engine: engineName, model: route.model, label: route.label || route.id, status: 'running', startedAt };
+        last = { routeId: route.id, engine: engineName, model: route.model, label: route.label || route.id, status: 'running', startedAt, callerTag };
         registerActive(route, engineName, startedAt);
         let checkpointAt = 0;
         const mcpServers = buildMcpServersForProfile(mcpProfile, {
@@ -800,13 +980,14 @@ async function delegate(args, { abortController = null, progressToken = null, ex
           }
         }
         const effectivePermissionPolicy = resolvePermissionPolicy(cfg, effectiveTier);
+        const wantKeepAlive = allowEdits && bugbotMode !== 'off';
         const runOnce = () => runAcp({
           route: effectiveRoute, acpCfg: engineCfg, task: routeTask, cwd: effectiveCwd,
           allowEdits, allowProtected: args.allow_protected_paths === true, filePaths, imagePaths,
           reasoningEffort: routeEffort, contextWindow: routeContext, stallTimeoutMs,
           extraSecrets: secrets, mcpServers: effectiveMcpServers, permissionPolicy: effectivePermissionPolicy,
           progressPath, fileContextMode, tier: effectiveTier, engineName,
-          externalSignal: effectiveAbort.signal,
+          externalSignal: effectiveAbort.signal, keepAlive: wantKeepAlive,
           onProgress: (ev) => {
             if (ev.type === 'tool') {
               appendProgressSafe(progressPath, `  - tool: ${ev.title}`, secrets);
@@ -835,20 +1016,29 @@ async function delegate(args, { abortController = null, progressToken = null, ex
             }
           },
         });
-        let r = await runOnce();
-        // A rate limit is usually transient: one short pause beats losing the
-        // session and re-briefing a fresh agent on the next route.
-        if (!effectiveAbort.signal.aborted && retryOnRateLimit && r.status === 'error' && r.reasonType === 'limit' && r.limitKind === 'rate_limit') {
-          const headerDelay = parseResetDelaySec(r.rateLimitHeaders);
-          const backoffMs = headerDelay != null
-            ? Math.min(30000, Math.max(2000, headerDelay * 1000))
-            : Math.min(15000, 2000 * (1 + failedRoutes.length));
-          appendProgressSafe(progressPath, `- [${stamp()}] RETRY ${route.id} po rate-limit (${backoffMs} ms)`, secrets);
-          emitActiveNote(taskId, `rate-limit — ponawiam ${route.label || route.id} za ${Math.round(backoffMs / 1000)} s`);
-          await new Promise((res2) => { const t = setTimeout(res2, backoffMs); t.unref?.(); });
+        let r;
+        try {
           r = await runOnce();
+          // A rate limit is usually transient: one short pause beats losing the
+          // session and re-briefing a fresh agent on the next route.
+          if (!effectiveAbort.signal.aborted && retryOnRateLimit && r.status === 'error' && r.reasonType === 'limit' && r.limitKind === 'rate_limit') {
+            const headerDelay = parseResetDelaySec(r.rateLimitHeaders);
+            const backoffMs = headerDelay != null
+              ? Math.min(30000, Math.max(2000, headerDelay * 1000))
+              : Math.min(15000, 2000 * (1 + failedRoutes.length));
+            appendProgressSafe(progressPath, `- [${stamp()}] RETRY ${route.id} po rate-limit (${backoffMs} ms)`, secrets);
+            emitActiveNote(taskId, `rate-limit — ponawiam ${route.label || route.id} za ${Math.round(backoffMs / 1000)} s`);
+            await new Promise((res2) => { const t = setTimeout(res2, backoffMs); t.unref?.(); });
+            r = await runOnce();
+          }
+        } catch (err) {
+          lease.release();
+          cbStore.releaseProbe(route);
+          throw err;
         }
         if (r.status === 'needs_decision') {
+          cbStore.releaseProbe(route);
+          lease.release();
           last.status = 'needs_decision';
           if (r.sessionId) {
             pausedMeta.set(r.sessionId, {
@@ -858,7 +1048,7 @@ async function delegate(args, { abortController = null, progressToken = null, ex
               confidentialOnly: args.confidential_only === true,
               intent: String(args.task_description || '').slice(0, 400),
               secrets, progressPath, effectiveTier, routeEffort, routeContext, stallTimeoutMs,
-              startedAt, taskPreview, snapshotRef, traceId, rootSpanId,
+              startedAt, taskPreview, snapshotRef, traceId, rootSpanId, callerTag,
               expiresAtMs: Date.now() + PAUSED_META_TTL_MS,
             });
           }
@@ -866,8 +1056,30 @@ async function delegate(args, { abortController = null, progressToken = null, ex
           return text(r.message);
         }
         if (r.status === 'ok') {
+          if (r.liveSession) activeLiveSession = r.liveSession;
           last = { ...last, status: 'ok', appliedEffort: r.appliedEffort, appliedContextWindow: r.appliedContextWindow };
           emitActiveNote(taskId, null);
+          const pipelineCwd = worktreeInfo ? worktreeInfo.worktreeDir : cwd;
+          let post;
+          try {
+            post = await runPostCompletionPipeline({
+              cfg, cwd: pipelineCwd, route, engineCfg, engineName, rawText: r.text, allowEdits,
+              allowProtected: args.allow_protected_paths === true,
+              bugbotMode, maxFixRounds, memoryMode,
+              confidentialOnly: args.confidential_only === true,
+              intent: String(args.task_description || '').slice(0, 400),
+              secrets, progressPath, effectiveTier, routeEffort, routeContext, stallTimeoutMs,
+              snapshotRef: worktreeInfo ? (worktreeInfo.baseRef || 'HEAD') : snapshotRef,
+              fallbackAcpRoutes: routes.filter((x) => x.type === 'acp' && x.id !== route.id),
+              verifyCommand: args.verify_command || null,
+              liveSession: r.liveSession || null,
+              traceId, parentSpanId: spanId,
+            });
+          } finally {
+            if (r.liveSession) { try { r.liveSession.close(); } catch { /* ignore */ } activeLiveSession = null; }
+            lease.release();
+            cbStore.releaseProbe(route);
+          }
           recordUsageEvent({
             kind: 'delegate', routeId: route.id, engine: engineName, model: route.model, family: routeFamily(route),
             tier: effectiveTier, status: 'ok', durationMs: Date.now() - startedAt,
@@ -875,32 +1087,52 @@ async function delegate(args, { abortController = null, progressToken = null, ex
             outputTokens: estimateTokens(r.text),
             tokensEstimated: !r.usageUsed,
             traceId, spanId, parentSpanId: rootSpanId,
+            w1Passed: post.w1Passed ?? null,
+            w2BlockingCount: post.w2BlockingCount ?? null,
+            callerTag,
           });
           appendProgressSafe(progressPath, `- [${stamp()}] DONE ${route.id} (${Date.now() - startedAt} ms)`, secrets);
+          let outPatch = null;
+          let worktreeApplyFailed = false;
+          let worktreeApplyNote = '';
           if (worktreeInfo) {
-            const patchRes = await extractWorktreePatch(worktreeInfo.path);
-            if (patchRes?.ok && patchRes.patch?.trim()) {
-              const applied = await applyWorktreePatch(cwd, patchRes.patch);
+            const patchRes = await extractWorktreePatch(worktreeInfo);
+            outPatch = patchRes?.ok ? patchRes.patch : null;
+            if (isolationMode === 'worktree' && outPatch?.trim()) {
+              const applied = await applyWorktreePatch(cwd, outPatch);
               if (!applied?.ok) {
-                appendProgressSafe(progressPath, `- [${stamp()}] WORKTREE apply failed: ${applied?.error || 'unknown'}`, secrets);
+                worktreeApplyFailed = true;
+                worktreeApplyNote = `\n\n⚠️ [worktree] Nie udało się automatycznie zaaplikować patcha do ${cwd} (${applied?.reason || 'conflict'}). Patch zachowany poniżej:\n\n\`\`\`diff\n${outPatch.slice(0, 24000)}\n\`\`\``;
+                appendProgressSafe(progressPath, `- [${stamp()}] WORKTREE apply failed: ${applied?.reason || 'unknown'}`, secrets);
               } else {
                 appendProgressSafe(progressPath, `- [${stamp()}] WORKTREE patch applied to ${cwd}`, secrets);
               }
             }
           }
-          const post = await runPostCompletionPipeline({
-            cfg, cwd, route, engineCfg, engineName, rawText: r.text, allowEdits,
-            allowProtected: args.allow_protected_paths === true,
-            bugbotMode, maxFixRounds, memoryMode,
-            confidentialOnly: args.confidential_only === true,
-            intent: String(args.task_description || '').slice(0, 400),
-            secrets, progressPath, effectiveTier, routeEffort, routeContext, stallTimeoutMs,
-            snapshotRef, fallbackAcpRoutes: routes.filter((x) => x.type === 'acp' && x.id !== route.id),
-            verifyCommand: args.verify_command || null,
-            traceId, parentSpanId: spanId,
-          });
-          return text(header(effectiveRoute, attempts, r, progressPath, snapshotRef) + post.text + (r.modelApplied === false ? '\n\n(uwaga: nie potwierdzono przełączenia modelu ACP)' : '') + (routeFamily(route) === 'gemini' && geminiBudgetWarnNote ? `\n\n${geminiBudgetWarnNote}` : ''));
+          const boardCard = compactBoardCard
+            ? buildCompactBoardCard({ routeId: route.id, family: routeFamily(route), callerTag, changedFiles: post.changedFiles || [], w1Passed: post.w1Passed ?? null, w2BlockingCount: post.w2BlockingCount ?? null, snapshotRef })
+            : null;
+          const mdOut = header(effectiveRoute, attempts, r, progressPath, snapshotRef)
+            + (boardCard ? boardCard + '\n\n' : '')
+            + post.text
+            + worktreeApplyNote
+            + (isolationMode === 'worktree_patch' && outPatch ? `\n\n\`\`\`diff\n${outPatch.slice(0, 24000)}\n\`\`\`` : '')
+            + (r.modelApplied === false ? '\n\n(uwaga: nie potwierdzono przełączenia modelu ACP)' : '')
+            + (routeFamily(route) === 'gemini' && geminiBudgetWarnNote ? `\n\n${geminiBudgetWarnNote}` : '');
+          const payload = {
+            ok: !worktreeApplyFailed,
+            ...(worktreeApplyFailed ? { applyFailed: true } : {}),
+            routeId: route.id, engine: engineName, model: route.model, family: routeFamily(route),
+            tier: effectiveTier, text: mdOut, changedFiles: post.changedFiles || [],
+            w1Passed: post.w1Passed ?? null, w2BlockingCount: post.w2BlockingCount ?? null,
+            snapshotRef, patch: (isolationMode === 'worktree_patch' || worktreeApplyFailed) ? outPatch : null, boardCard,
+          };
+          return responseFormat === 'json'
+            ? withState(JSON.stringify(payload, null, 2), payload, worktreeApplyFailed)
+            : withState(mdOut, payload, worktreeApplyFailed);
         }
+        lease.release();
+        cbStore.releaseProbe(route);
         if (r.fatal) acpBrokenEngines.add(engineName);
         if (r.limitKind === 'context_length') sawContextOverflow = true;
         const rType = r.reasonType || 'error';
@@ -957,6 +1189,9 @@ async function delegate(args, { abortController = null, progressToken = null, ex
             }
           },
         });
+        if (args.rest_apply_edits === true && allowEdits && !routeTask.includes('<<<<<<< SEARCH')) {
+          routeTask += `\n\n${REST_PATCH_INSTRUCTIONS}`;
+        }
         let r = await runRestOnce();
         // Same transient-rate-limit courtesy the ACP path gets: one short pause
         // before spending a different route's quota on the same request.
@@ -971,6 +1206,7 @@ async function delegate(args, { abortController = null, progressToken = null, ex
           r = await runRestOnce();
         }
         if (r.ok && r.needsDecision) {
+          cbStore.releaseProbe(route);
           last.status = 'needs_decision';
           recordUsageEvent({
             kind: 'delegate', routeId: route.id, engine: 'rest', model: route.model, family: routeFamily(route),
@@ -989,6 +1225,43 @@ async function delegate(args, { abortController = null, progressToken = null, ex
         if (r.ok) {
           last = { ...last, status: 'ok', appliedEffort: null, appliedContextWindow: null };
           emitActiveNote(taskId, null);
+          const pipelineCwd = worktreeInfo ? worktreeInfo.worktreeDir : cwd;
+          let restAppliedFiles = [];
+          let restPatchNote = '';
+          let restEditsActive = false;
+          if (args.rest_apply_edits === true && allowEdits) {
+            const blocks = parsePatchBlocks(r.text);
+            if (blocks.length) {
+              const applied = applyPatchBlocks({
+                blocks, cwd: pipelineCwd, allowProtected: args.allow_protected_paths === true,
+                blockedWritePaths: cfg.acp?.blockedWritePaths || [], decideFileToolFn: safetyDecideFileTool,
+              });
+              restAppliedFiles = applied.appliedFiles || [];
+              if (applied.ok && restAppliedFiles.length) {
+                restEditsActive = true;
+                restPatchNote = `\n\n> [fast-apply] Zaaplikowano bloki SEARCH/REPLACE do: ${restAppliedFiles.join(', ')}`;
+                appendProgressSafe(progressPath, `- [${stamp()}] FAST-APPLY REST ${route.id}: ${restAppliedFiles.join(', ')}`, secrets);
+              } else if (applied.failedBlocks?.length) {
+                restPatchNote = `\n\n> [fast-apply] Nie udało się zaaplikować ${applied.failedBlocks.length} bloków: ${applied.failedBlocks.map((b) => `${b.file} (${b.reason})`).join('; ')}`;
+              }
+            }
+          }
+          let post;
+          try {
+            post = await runPostCompletionPipeline({
+              cfg, cwd: pipelineCwd, route, engineCfg: null, engineName: 'rest', rawText: r.text + restPatchNote,
+              allowEdits: restEditsActive, allowProtected: args.allow_protected_paths === true,
+              bugbotMode: restEditsActive ? bugbotMode : 'off', maxFixRounds: restEditsActive ? 1 : 0, memoryMode,
+              confidentialOnly: args.confidential_only === true,
+              intent: String(args.task_description || '').slice(0, 400),
+              secrets, progressPath, effectiveTier, routeEffort, routeContext, stallTimeoutMs,
+              snapshotRef: worktreeInfo ? (worktreeInfo.baseRef || 'HEAD') : snapshotRef,
+              verifyCommand: restEditsActive ? (args.verify_command || null) : null,
+              traceId, parentSpanId: spanId,
+            });
+          } finally {
+            cbStore.releaseProbe(route);
+          }
           recordUsageEvent({
             kind: 'delegate', routeId: route.id, engine: 'rest', model: route.model, family: routeFamily(route),
             tier: effectiveTier, status: 'ok', durationMs: Date.now() - startedAt, ttftMs: r.ttftMs || null,
@@ -999,18 +1272,45 @@ async function delegate(args, { abortController = null, progressToken = null, ex
             tokensEstimated: !r.usage,
             rateLimitHeaders: r.rateLimitHeaders || null,
             traceId, spanId, parentSpanId: rootSpanId,
+            w1Passed: post.w1Passed ?? null,
+            w2BlockingCount: post.w2BlockingCount ?? null,
+            callerTag,
           });
           appendProgressSafe(progressPath, `- [${stamp()}] DONE ${route.id} (${Date.now() - startedAt} ms)`, secrets);
-          const post = await runPostCompletionPipeline({
-            cfg, cwd, route, engineCfg: null, engineName: 'rest', rawText: r.text, allowEdits: false,
-            allowProtected: false, bugbotMode: 'off', maxFixRounds: 0, memoryMode,
-            confidentialOnly: args.confidential_only === true,
-            intent: String(args.task_description || '').slice(0, 400),
-            secrets, progressPath, effectiveTier, routeEffort, routeContext, stallTimeoutMs,
-            snapshotRef, traceId, parentSpanId: spanId,
-          });
-          return text(header(effectiveRoute, attempts, {}, progressPath, snapshotRef) + post.text + (routeFamily(route) === 'gemini' && geminiBudgetWarnNote ? `\n\n${geminiBudgetWarnNote}` : ''));
+          let outPatch = null;
+          let worktreeApplyFailed = false;
+          let worktreeApplyNote = '';
+          if (worktreeInfo && restEditsActive) {
+            const patchRes = await extractWorktreePatch(worktreeInfo);
+            outPatch = patchRes?.ok ? patchRes.patch : null;
+            if (isolationMode === 'worktree' && outPatch?.trim()) {
+              const applied = await applyWorktreePatch(cwd, outPatch);
+              if (!applied?.ok) {
+                worktreeApplyFailed = true;
+                worktreeApplyNote = `\n\n⚠️ [worktree] Nie udało się automatycznie zaaplikować patcha do ${cwd} (${applied?.reason || 'conflict'}). Patch zachowany poniżej:\n\n\`\`\`diff\n${outPatch.slice(0, 24000)}\n\`\`\``;
+                appendProgressSafe(progressPath, `- [${stamp()}] WORKTREE apply failed: ${applied?.reason || 'unknown'}`, secrets);
+              } else {
+                appendProgressSafe(progressPath, `- [${stamp()}] WORKTREE patch applied to ${cwd}`, secrets);
+              }
+            }
+          }
+          const boardCard = compactBoardCard
+            ? buildCompactBoardCard({ routeId: route.id, family: routeFamily(route), callerTag, changedFiles: post.changedFiles || restAppliedFiles, w1Passed: post.w1Passed ?? null, w2BlockingCount: post.w2BlockingCount ?? null, snapshotRef })
+            : null;
+          const mdOut = header(effectiveRoute, attempts, {}, progressPath, snapshotRef) + (boardCard ? boardCard + '\n\n' : '') + post.text + worktreeApplyNote + (routeFamily(route) === 'gemini' && geminiBudgetWarnNote ? `\n\n${geminiBudgetWarnNote}` : '');
+          const payload = {
+            ok: !worktreeApplyFailed,
+            ...(worktreeApplyFailed ? { applyFailed: true } : {}),
+            routeId: route.id, engine: 'rest', model: route.model, family: routeFamily(route),
+            tier: effectiveTier, text: mdOut, changedFiles: post.changedFiles || restAppliedFiles,
+            w1Passed: post.w1Passed ?? null, w2BlockingCount: post.w2BlockingCount ?? null,
+            snapshotRef, patch: (isolationMode === 'worktree_patch' || worktreeApplyFailed) ? outPatch : null, boardCard,
+          };
+          return responseFormat === 'json'
+            ? withState(JSON.stringify(payload, null, 2), payload, worktreeApplyFailed)
+            : withState(mdOut, payload, worktreeApplyFailed);
         }
+        cbStore.releaseProbe(route);
         if (r.limitKind === 'context_length') sawContextOverflow = true;
         const rType = r.reasonType || (r.skipped ? 'skipped' : 'error');
         if (!r.skipped) {
@@ -1041,6 +1341,7 @@ async function delegate(args, { abortController = null, progressToken = null, ex
         );
         log('REST failed', route.id, rType, r.reason);
       } else {
+        cbStore.releaseProbe(route);
         attempts.push(`- ${route.id}: nieznany typ ${route.type}`);
       }
     }
@@ -1050,10 +1351,15 @@ async function delegate(args, { abortController = null, progressToken = null, ex
     }
     return text(`Wszystkie trasy zawiodły:\n${attempts.join('\n')}${progressPath ? `\n\nPlik postępu: ${progressPath}` : ''}\n\nUżyj natywnego subagenta fast-scout (flash) lub kontynuuj bezpośrednio w Antigravity.`, true);
   } finally {
+    if (activeLiveSession) {
+      try { activeLiveSession.close(); } catch { /* ignore */ }
+      activeLiveSession = null;
+    }
     if (worktreeInfo) {
-      await removeIsolatedWorktree(cwd, worktreeInfo.path, worktreeInfo.branch).catch(() => {});
+      await removeIsolatedWorktree(cwd, worktreeInfo).catch(() => {});
     }
     activeTasks.delete(taskId);
+    notifyResourceUpdated(CAPABILITIES_URI);
     if (last) {
       recentRuns.unshift({
         routeId: last.routeId, engine: last.engine, model: last.model, label: last.label,
@@ -1066,6 +1372,7 @@ async function delegate(args, { abortController = null, progressToken = null, ex
         reasonType: last.reasonType || null,
         limitKind: last.limitKind || null,
         progressPath: progressPath || null,
+        callerTag: last.callerTag || callerTag || null,
       });
       if (recentRuns.length > 8) recentRuns.length = 8;
     }
@@ -1148,7 +1455,8 @@ async function runPostCompletionPipeline({
   cfg, cwd, route, engineCfg, engineName, rawText, allowEdits, allowProtected,
   bugbotMode, maxFixRounds, memoryMode, confidentialOnly, intent,
   secrets, progressPath, effectiveTier, routeEffort, routeContext, stallTimeoutMs,
-  snapshotRef = null, fallbackAcpRoutes = [], verifyCommand = null, traceId = null, parentSpanId = null,
+  snapshotRef = null, fallbackAcpRoutes = [], verifyCommand = null, liveSession = null,
+  traceId = null, parentSpanId = null,
 }) {
   const { candidates, strippedText } = memoryMode === 'read_auto'
     ? extractMemoryCandidates(rawText, secrets)
@@ -1165,23 +1473,82 @@ async function runPostCompletionPipeline({
     if (deduped.length) {
       const approved = await verifyMemoryCandidatesViaRoutine(cfg, deduped, cwd, secrets, { confidentialOnly });
       if (approved.length) {
-        const saved = await rememberApprovedCandidates(approved, { cwd, secretValues: secrets });
+        const saved = await rememberApprovedCandidates(approved, { cwd, secretValues: secrets, changedFiles: changed });
         if (saved.saved.length) {
           memNote = `\n\n> [mnemon] Zapisano automatycznie ${saved.saved.length} zweryfikowanych faktów (importance=2, 0 tur AGY).`;
           appendProgressSafe(progressPath, `- [${stamp()}] MNEMON saved ${saved.saved.length} insights`, secrets);
         }
       }
     }
-    return { text: strippedText + memNote };
+    return { text: strippedText + memNote, changedFiles: changed, w1Passed: null, w2BlockingCount: null };
   }
 
   const notes = [];
   const effectivePermissionPolicy = resolvePermissionPolicy(cfg, effectiveTier);
   let fixRoundsUsed = 0;
-  let gate = runQualityGate({ cwd, baseRef, secretValues: secrets });
+  let gate = await runQualityGateAsync({ cwd, baseRef, secretValues: secrets });
+  let verifySummary = '';
+  const maybeRunVerify = async () => {
+    if (!verifyCommand) return { ok: true, skipped: true };
+    const vr = await runVerifyCommand(verifyCommand, { cwd, decideCommandFn: safetyDecideCommand });
+    if (!vr.allowed) {
+      verifySummary = `\n> [verify_command] Pominięto (spoza allowlisty: ${vr.reason || 'blocked'}): \`${verifyCommand}\``;
+      return { ok: true, skipped: true };
+    }
+    if (vr.ok) {
+      verifySummary = `\n- **verify_command** [✅ PASS]: \`${verifyCommand}\` (${vr.durationMs} ms)`;
+      return { ok: true, skipped: false };
+    }
+    verifySummary = `\n- **verify_command** [❌ FAIL]: \`${verifyCommand}\` (exit ${vr.exitCode})\n${(vr.stderr || vr.stdout || '').slice(0, 1500)}`;
+    gate = { ...gate, ok: false, summary: `${gate.summary}${verifySummary}` };
+    return { ok: false, skipped: false };
+  };
+  if (gate.ok && !gate.secretBlocked && verifyCommand) await maybeRunVerify();
   appendProgressSafe(progressPath, `- [${stamp()}] BUGBOT W1 (${gate.ok ? 'PASS' : 'FAIL'}, ${gate.changedFiles.length} files${baseRef ? ', scoped to snapshot' : ''})`, secrets);
 
   const runFixOnRoute = async (fixPrompt) => {
+    // O-1: Reuse the live ACP session first (warm prefix cache + loaded AST/LSP/MCP).
+    if (liveSession && typeof liveSession.promptFollowUp === 'function') {
+      const t0 = Date.now();
+      const reused = await liveSession.promptFollowUp(fixPrompt, { stallTimeoutMs });
+      recordUsageEvent({
+        kind: 'fix_loop', routeId: route.id, engine: engineName, model: route.model,
+        family: routeFamily(route), tier: effectiveTier,
+        status: reused.status === 'ok' ? 'ok' : 'error', durationMs: Date.now() - t0,
+        inputTokens: estimateTokens(fixPrompt), outputTokens: estimateTokens(reused.text || ''),
+        tokensEstimated: true, savedAgyTurn: true,
+        traceId, spanId: newSpanId(), parentSpanId,
+      });
+      if (reused.status === 'needs_decision') {
+        try { cancelPausedSession(reused.sessionId || liveSession.sessionId); } catch { /* ignore */ }
+        try { liveSession.close?.(); } catch { /* ignore */ }
+      }
+      if (reused.status === 'ok') return reused;
+    }
+    // REST Fast-Apply 1-shot fix round when engineCfg is null (SOTA-1).
+    if (!engineCfg && engineName === 'rest') {
+      const t0 = Date.now();
+      const rr = await callRest({
+        route, task: `${fixPrompt}\n\n${REST_PATCH_INSTRUCTIONS}`, cwd,
+        filePaths: gate.changedFiles.slice(0, 10), reasoningEffort: 'high', maxFileChars: 120000,
+      });
+      if (rr.ok) {
+        const blks = parsePatchBlocks(rr.text);
+        if (blks.length) {
+          const ap = applyPatchBlocks({ blocks: blks, cwd, allowProtected, blockedWritePaths: cfg.acp?.blockedWritePaths || [], decideFileToolFn: safetyDecideFileTool });
+          recordUsageEvent({
+            kind: 'fix_loop', routeId: route.id, engine: 'rest', model: route.model,
+            family: routeFamily(route), tier: effectiveTier,
+            status: ap.ok ? 'ok' : 'error', durationMs: Date.now() - t0,
+            inputTokens: rr.usage?.prompt_tokens || estimateTokens(fixPrompt),
+            outputTokens: rr.usage?.completion_tokens || estimateTokens(rr.text || ''),
+            tokensEstimated: !rr.usage, savedAgyTurn: true, traceId, spanId: newSpanId(), parentSpanId,
+          });
+          if (ap.ok) return { status: 'ok', text: rr.text };
+        }
+      }
+      return { status: 'error' };
+    }
     const candidatesFix = [{ route, acpCfg: engineCfg, engineName }];
     for (const fb of fallbackAcpRoutes.slice(0, 1)) {
       const fbEng = fb.engine || 'commandcode';
@@ -1217,18 +1584,19 @@ async function runPostCompletionPipeline({
   };
 
   // Auto-fix loop for Layer 1 failures (0 AGY turns!)
-  while (!gate.ok && !gate.secretBlocked && engineCfg && fixRoundsUsed < maxFixRounds) {
+  while (!gate.ok && !gate.secretBlocked && (engineCfg || engineName === 'rest') && fixRoundsUsed < maxFixRounds) {
     fixRoundsUsed++;
     const fixPrompt =
       `Warstwa 1 (deterministyczna bramka jakości) wykryła błędy w Twoich zmianach. Napraw je i nie ruszaj niepowiązanych plików:\n\n${gate.summary}`;
     appendProgressSafe(progressPath, `- [${stamp()}] BUGBOT W1 auto-fix round ${fixRoundsUsed} on ${route.id}`, secrets);
     const fixRes = await runFixOnRoute(fixPrompt);
     if (fixRes.status !== 'ok') break;
-    gate = runQualityGate({ cwd, baseRef, secretValues: secrets });
+    gate = await runQualityGateAsync({ cwd, baseRef, secretValues: secrets });
+    if (gate.ok && !gate.secretBlocked && verifyCommand) await maybeRunVerify();
     appendProgressSafe(progressPath, `- [${stamp()}] BUGBOT W1 re-check after round ${fixRoundsUsed}: ${gate.ok ? 'PASS' : 'FAIL'}`, secrets);
   }
 
-  notes.push(gate.summary);
+  notes.push(gate.summary + (verifySummary && !gate.summary.includes(verifySummary) ? verifySummary : ''));
 
   let review = null;
   let memSavedCount = 0;
@@ -1245,13 +1613,13 @@ async function runPostCompletionPipeline({
     appendProgressSafe(progressPath, `- [${stamp()}] BUGBOT W2 (${review.routeId || 'skip'}: blocking=${review.blocking?.length || 0}, shouldFix=${review.shouldFix?.length || 0})`, secrets);
 
     if (review.memoryApproved?.length) {
-      const saved = await rememberApprovedCandidates(review.memoryApproved, { cwd, secretValues: secrets });
+      const saved = await rememberApprovedCandidates(review.memoryApproved, { cwd, secretValues: secrets, changedFiles: gate.changedFiles });
       memSavedCount = saved.saved.length;
       if (memSavedCount) appendProgressSafe(progressPath, `- [${stamp()}] MNEMON saved ${memSavedCount} W2-verified insights`, secrets);
     }
 
     // 1 auto-fix round for W2 Blocking findings + re-run W1 (0 AGY turns!)
-    if (review.ok && !review.skipped && review.blocking?.length && engineCfg && fixRoundsUsed < maxFixRounds) {
+    if (review.ok && !review.skipped && review.blocking?.length && (engineCfg || engineName === 'rest') && fixRoundsUsed < maxFixRounds) {
       fixRoundsUsed++;
       const fixPrompt =
         `Warstwa 2 (cross-model Bugbot: ${review.routeId}) znalazła błędy Blocking w Twoim diffie. Napraw wyłącznie poniższe problemy:\n\n` +
@@ -1260,7 +1628,8 @@ async function runPostCompletionPipeline({
       const fixRes = await runFixOnRoute(fixPrompt);
       if (fixRes.status === 'ok') {
         w2FixRan = true;
-        gate = runQualityGate({ cwd, baseRef, secretValues: secrets });
+        gate = await runQualityGateAsync({ cwd, baseRef, secretValues: secrets });
+        if (gate.ok && !gate.secretBlocked && verifyCommand) await maybeRunVerify();
         notes.push(
           `\n### Ponowna Warstwa 1 po poprawce W2 (${gate.ok ? 'PASS' : 'FAIL — WYMAGA UWAGI AGY'})\n${gate.summary}`,
         );
@@ -1281,11 +1650,7 @@ async function runPostCompletionPipeline({
   } else if (gate.ok && !gate.secretBlocked && deduped.length) {
     // Only verify & save memory candidates when Layer 1 passed (never persist notes from broken runs)
     const approved = await verifyMemoryCandidatesViaRoutine(cfg, deduped, cwd, secrets, { confidentialOnly });
-    if (approved.length) memSavedCount = (await rememberApprovedCandidates(approved, { cwd, secretValues: secrets })).saved.length;
-  }
-
-  if (verifyCommand && gate.ok) {
-    notes.push(`\n> [verify_command] Żądana komenda weryfikacji: \`${verifyCommand}\` (nieuruchamiana w ślepej powłoce routera — zweryfikuj w bezpiecznym shellu lub przez .agents/bugbot.json).`);
+    if (approved.length) memSavedCount = (await rememberApprovedCandidates(approved, { cwd, secretValues: secrets, changedFiles: gate.changedFiles })).saved.length;
   }
 
   if (memSavedCount) {
@@ -1295,7 +1660,12 @@ async function runPostCompletionPipeline({
     notes.push(`> [bugbot] Wykonano ${fixRoundsUsed} automatycznych rund naprawczych wewnątrz routera (0 dodatkowych tur AGY).`);
   }
 
-  return { text: `${strippedText}\n\n---\n${notes.join('\n')}` };
+  return {
+    text: `${strippedText}\n\n---\n${notes.join('\n')}`,
+    changedFiles: gate.changedFiles || changed,
+    w1Passed: gate.ok,
+    w2BlockingCount: review?.ok ? (review.blocking?.length || 0) : null,
+  };
 }
 
 function header(route, attempts, r = {}, progressPath = null, snapshotRef = null) {
@@ -1325,7 +1695,13 @@ function computeEnginesAvailable(cfg) {
   return enginesAvailable;
 }
 
-async function fetchBalancesNonBlocking(timeoutMs = 1200) {
+// O-3: Stale-While-Revalidate (0ms when stale data exists; short cold-start cap).
+async function fetchBalancesNonBlocking(timeoutMs = 600) {
+  const { data, stale } = getStaleOrCachedExternalBalances();
+  if (data) {
+    if (stale) fetchExternalBalances({ force: false }).catch(() => {});
+    return data;
+  }
   let timer = null;
   try {
     return await Promise.race([
@@ -1392,8 +1768,9 @@ async function buildRouterState() {
   }
   const recentTraces = [...recentTracesMap.entries()].map(([traceId, spans]) => ({ traceId, spans: spans.reverse() }));
   return {
-    version: '3.0.0',
+    version: '3.2.0',
     routingStrategy: cfg.routing?.strategy || 'adaptive',
+    engineLeases: getActiveLeasesSnapshot(),
     configPath: CONFIG_PATH,
     configFileUri: 'file:///' + CONFIG_PATH.replace(/\\/g, '/'),
     cliScript: cfg.acp.cliScript,
@@ -1599,6 +1976,15 @@ function manage(args) {
       saveConfig(CONFIG_PATH, cfg);
       return text(`OK: set_permission_policy (${tName ? `tier ${tName}` : 'global'} -> ${tName && (policy === 'inherit' || policy === '') ? 'inherit' : policy}).`);
     }
+    case 'set_routing_strategy': {
+      const strategy = String(args.strategy || '').trim();
+      if (!['bandit', 'adaptive', 'static'].includes(strategy)) {
+        return text(`Nieznana strategia: ${strategy} (dozwolone: bandit, adaptive, static).`, true);
+      }
+      cfg.routing = { ...(cfg.routing || {}), strategy };
+      saveConfig(CONFIG_PATH, cfg);
+      return text(`OK: set_routing_strategy (${strategy}).`);
+    }
     default:
       return text(`Nieznana akcja: ${args.action}`, true);
   }
@@ -1750,6 +2136,11 @@ async function appAction(args) {
       const label = args.policy === 'inherit' ? 'dziedziczenie globalne' : args.policy;
       return done(`Ustawiono uprawnienia ${target}: ${label}.`);
     }
+    case 'set_routing_strategy': {
+      const r = manage({ action: 'set_routing_strategy', strategy: args.strategy });
+      if (r.isError) return bad(r.content[0].text);
+      return done(`Ustawiono strategię routingu: ${args.strategy}.`);
+    }
     default:
       return bad(`Nieznana akcja: ${args.action}`);
   }
@@ -1762,7 +2153,7 @@ async function handle(msg) {
   try {
     switch (method) {
       case 'initialize':
-        return reply({ protocolVersion: params.protocolVersion || '2025-03-26', capabilities: { tools: {}, resources: {} }, serverInfo: { name: 'agyro', version: '3.0.0', icons: AGYRO_ICONS } });
+        return reply({ protocolVersion: params.protocolVersion || '2025-03-26', capabilities: { tools: {}, resources: { subscribe: true } }, serverInfo: { name: 'agyro', version: '3.2.0', icons: AGYRO_ICONS } });
       case 'notifications/initialized':
         return;
       case 'notifications/cancelled': {
@@ -1784,6 +2175,12 @@ async function handle(msg) {
             { uri: CAPABILITIES_URI, name: 'agyro capabilities', description: 'Live operational capabilities, healthy routes per tier, plan-limit guardrails, optional Pro tools, and routing matrix.', mimeType: 'application/json', icons: AGYRO_ICONS },
           ],
         });
+      case 'resources/subscribe':
+        if (params.uri) resourceSubscriptions.add(String(params.uri));
+        return reply({});
+      case 'resources/unsubscribe':
+        if (params.uri) resourceSubscriptions.delete(String(params.uri));
+        return reply({});
       case 'resources/templates/list':
         return reply({ resourceTemplates: [] });
       case 'resources/read': {
@@ -1799,6 +2196,10 @@ async function handle(msg) {
             cooldowns: getAllCooldowns(),
             healthStats: computeRouteHealthMap(),
             externalBalances,
+            circuitBreakerSnapshot: getCircuitBreakerSnapshot(),
+            adaptiveScores: computeAdaptiveRouteScores({ gamma: cfg.routing?.gamma ?? 0.85, minSamples: cfg.routing?.minSamples ?? 5, kind: 'delegate' }),
+            activeLocks: getBusyEnginesSnapshot({ engineCaps: cfg.engineLimits || {} }),
+            routingStrategy: cfg.routing?.strategy || 'adaptive',
           });
           return reply({ contents: [{ uri: CAPABILITIES_URI, mimeType: 'application/json', text: JSON.stringify(report, null, 2) }] });
         }
@@ -1812,26 +2213,33 @@ async function handle(msg) {
           if (a.async === true) {
             const taskId = `async-${++activeSeq}-${Date.now()}`;
             const ac = new AbortController();
-            const rec = { id: taskId, status: 'running', startedAt: new Date().toISOString(), finishedAt: null, result: null, error: null, abortController: ac };
+            const rec = { id: taskId, status: 'running', startedAt: new Date().toISOString(), finishedAt: null, finishedAtMs: null, result: null, error: null, abortController: ac };
             asyncTasks.set(taskId, rec);
             delegate(a, { abortController: ac, externalTaskId: taskId })
               .then((res) => {
                 rec.status = ac.signal.aborted ? 'cancelled' : (res?.isError ? 'error' : 'completed');
                 rec.result = res;
                 rec.finishedAt = new Date().toISOString();
+                rec.finishedAtMs = Date.now();
               })
               .catch((err) => {
                 rec.status = 'error';
                 rec.error = err?.message || String(err);
                 rec.finishedAt = new Date().toISOString();
+                rec.finishedAtMs = Date.now();
               });
-            return reply(withState(`Uruchomiono asynchroniczne zadanie: ${taskId}`, { task_id: taskId, status: 'running' }));
+            return reply(withState(`Uruchomiono asynchroniczne zadanie: ${taskId}`, { ok: true, task_id: taskId, status: 'running' }));
           }
           const ac = new AbortController();
           const reqKey = id !== undefined ? String(id) : null;
           if (reqKey) inFlightRequests.set(reqKey, { abortController: ac, startedAt: Date.now(), status: 'running' });
           try {
             const res = await delegate(a, { abortController: ac, progressToken: params._meta?.progressToken ?? null });
+            if (res && !res.isError && !res.structuredContent) {
+              const txt = res.content?.[0]?.text || '';
+              const isPause = txt.startsWith(MARKER);
+              res.structuredContent = { ok: !isPause, needsDecision: isPause, text: txt };
+            }
             return reply(res);
           } finally {
             if (reqKey) inFlightRequests.delete(reqKey);
@@ -1857,10 +2265,20 @@ async function handle(msg) {
           }
           return reply(withState(`Zadanie ${rec.id} już zakończone (${rec.status}).`, { task_id: rec.id, status: rec.status }));
         }
-        if (params.name === 'list_router_models' || params.name === 'open_router_panel') return reply(await listModels());
+        if (params.name === 'list_router_models') {
+          const full = await listModels();
+          if (a.include_ui_state === true) return reply(full);
+          const sc = full.structuredContent || {};
+          return reply(withState(full.content[0].text, {
+            version: sc.version, proMode: sc.proMode, routingStrategy: sc.routingStrategy,
+            acpPermissionPolicy: sc.acpPermissionPolicy,
+            routeCount: sc.routes?.length || 0, activeCooldownsCount: Object.keys(sc.cooldowns || {}).length,
+          }));
+        }
+        if (params.name === 'open_router_panel') return reply(await listModels());
         if (params.name === 'manage_router_models') {
           const r = manage(a);
-          if (a.action === 'set_permission_policy' && !r.isError) {
+          if ((a.action === 'set_permission_policy' || a.action === 'set_routing_strategy') && !r.isError) {
             return reply(withState(r.content[0].text, await buildRouterState()));
           }
           return reply(r);
@@ -1868,7 +2286,7 @@ async function handle(msg) {
         if (params.name === 'app_router_action') return reply(await appAction(a));
         if (params.name === 'run_quality_gate') {
           const cfg = loadConfig(CONFIG_PATH);
-          const res = runQualityGate({
+          const res = await runQualityGateAsync({
             cwd: a.working_directory || process.cwd(),
             baseRef: a.base_ref || null,
             paths: a.paths || null,
@@ -1887,6 +2305,7 @@ async function handle(msg) {
             excludeFamily: a.exclude_family || null,
             preferredModel: a.preferred_model || null,
             confidentialOnly: a.confidential_only === true,
+            reviewMode: a.review_mode === 'adversarial' ? 'adversarial' : 'standard',
             secretValues: secretValuesForConfig(cfg),
             cooldowns: getAllCooldowns(),
             onUsage: (ev) => recordUsageEvent(ev),
@@ -1894,8 +2313,9 @@ async function handle(msg) {
           if (!res.ok) return reply(text(`Warstwa 2 (review_diff) błąd: ${res.reason}`, true));
           if (res.skipped) return reply(text(`Warstwa 2 (review_diff): pominięto (${res.reason}).`));
           const sameFamWarn = res.sameFamilyFallback ? ' · ⚠️ FALLBACK NA RODZINĘ AUTORA' : '';
+          const modeLabel = res.reviewMode === 'adversarial' ? ' · RED-TEAM ADVERSARIAL' : '';
           const out =
-            `### Warstwa 2 — Cross-Model Review (${res.routeId} · rodzina: ${res.family}, wykluczono: ${res.excludedFamily || 'brak'}${sameFamWarn}, ${res.durationMs} ms)\n\n` +
+            `### Warstwa 2 — Cross-Model Review (${res.routeId} · rodzina: ${res.family}, wykluczono: ${res.excludedFamily || 'brak'}${sameFamWarn}${modeLabel}, ${res.durationMs} ms)\n\n` +
             (res.noIssues ? '✅ `NO_ISSUES`' : res.reviewBody);
           return reply(text(out));
         }
@@ -1904,7 +2324,14 @@ async function handle(msg) {
           const summary = readUsageSummary({ period });
           const balances = a.refresh_balances ? await fetchExternalBalances({ force: false }) : null;
           const st = await buildRouterState();
-          return reply(withState(formatUsageMarkdown(summary, balances, st.budgets), { ...st, usageReport: summary, externalBalances: balances }));
+          const md = formatUsageMarkdown(summary, balances, st.budgets);
+          if (a.include_ui_state === true) {
+            return reply(withState(md, { ...st, usageReport: summary, externalBalances: balances }));
+          }
+          return reply(withState(md, {
+            version: st.version, period, totals: summary.totals,
+            activeCooldownsCount: Object.keys(st.cooldowns || {}).length,
+          }));
         }
         if (params.name === 'get_router_capabilities') {
           const cfg = loadConfig(CONFIG_PATH);
@@ -1914,6 +2341,10 @@ async function handle(msg) {
             cooldowns: getAllCooldowns(),
             healthStats: computeRouteHealthMap(),
             externalBalances,
+            circuitBreakerSnapshot: getCircuitBreakerSnapshot(),
+            adaptiveScores: computeAdaptiveRouteScores({ gamma: cfg.routing?.gamma ?? 0.85, minSamples: cfg.routing?.minSamples ?? 5, kind: 'delegate' }),
+            activeLocks: getBusyEnginesSnapshot({ engineCaps: cfg.engineLimits || {} }),
+            routingStrategy: cfg.routing?.strategy || 'adaptive',
           });
           return reply(withState(report.markdown, report));
         }
@@ -1964,5 +2395,5 @@ if (IS_MAIN) {
     const rot = rotateLedgerIfNeeded();
     if (rot.rotated) log(`rotated ledger: archived ${rot.archived} entries (${rot.months.join(', ')})`);
   } catch { /* non-fatal */ }
-  log(`ready v3.0.0 (config: ${CONFIG_PATH})`);
+  log(`ready v3.2.0 (config: ${CONFIG_PATH})`);
 }

@@ -121,6 +121,7 @@ function killTreeForce(pid) {
 function kill(s, { graceful = true } = {}) {
   if (s.killed) return;
   s.killed = true;
+  if (s.keepAliveIdleTimer) { clearTimeout(s.keepAliveIdleTimer); s.keepAliveIdleTimer = null; }
   if (s.stallTimer) { clearTimeout(s.stallTimer); s.stallTimer = null; }
   if (s.monitorTimer) { clearInterval(s.monitorTimer); s.monitorTimer = null; }
   if (s.abortCleanup) { try { s.abortCleanup(); } catch { /* ignore */ } s.abortCleanup = null; }
@@ -553,7 +554,7 @@ export function runAcp({
   extraSecrets = [], mcpServers = [], permissionPolicy = null, progressPath = null,
   fileContextMode = 'auto', tier = 'auto', engineName = '',
   monitorIntervalMs = DEFAULT_MONITOR_INTERVAL_MS, hardTimeoutCapMs = null,
-  externalSignal = null,
+  externalSignal = null, keepAlive = false,
 }) {
   const engine = engineCfg || acpCfg;
   const rawPolicy = (permissionPolicy && permissionPolicy !== 'inherit')
@@ -576,7 +577,7 @@ export function runAcp({
   const s = {
     id: null, child, nextId: 1, pending: new Map(), buf: '', text: '', planFallbackText: '', tools: [], runningTools: new Set(), route, cwd, acpCfg: engine,
     allowEdits, allowProtected, permissionPolicy: effectivePermissionPolicy, progressPath: progressPath ? path.resolve(progressPath) : null,
-    settle: null, timer: null, pausedReq: null, expiresAt: 0,
+    settle: null, timer: null, pausedReq: null, expiresAt: 0, keepAliveIdleTimer: null,
     started: false, startedAt: Date.now(), stderr: '', modelApplied: false, timeoutMs,
     hardTimeoutCapMs: Number(hardTimeoutCapMs) > 0 ? Number(hardTimeoutCapMs) : (Number(route.hardTimeoutCapMs) || Number(engine.hardTimeoutCapMs) || null),
     stallTimeoutMs: effectiveStallMs, monitorIntervalMs: Number(monitorIntervalMs) >= 0 ? Number(monitorIntervalMs) : DEFAULT_MONITOR_INTERVAL_MS,
@@ -634,7 +635,7 @@ export function runAcp({
   const outcome = armOutcome(s, timeoutMs);
   (async () => {
     try {
-      await request(s, 'initialize', { protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: 'agyro', version: '3.0.0' } });
+      await request(s, 'initialize', { protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: 'agyro', version: '3.2.0' } });
       let ns;
       const desiredMcp = engine.supportsMcp === false ? [] : (Array.isArray(mcpServers) && mcpServers.length ? mcpServers : []);
       try {
@@ -721,6 +722,21 @@ export function runAcp({
               : { status: 'error', error: 'empty ACP response' }));
             return kill(s);
           }
+          if (keepAlive && s.id && child.exitCode == null && child.signalCode == null) {
+            const idleTimer = setTimeout(() => { if (!s.killed) kill(s, { graceful: true }); }, 120_000);
+            idleTimer.unref?.();
+            s.keepAliveIdleTimer = idleTimer;
+            const liveSession = {
+              sessionId: s.id,
+              promptFollowUp: (followUpText, opts = {}) => promptExistingAcpSession(s, followUpText, opts),
+              close: ({ graceful = true } = {}) => {
+                if (s.keepAliveIdleTimer) { clearTimeout(s.keepAliveIdleTimer); s.keepAliveIdleTimer = null; }
+                kill(s, { graceful });
+              },
+            };
+            s.settle?.({ status: 'ok', text, modelApplied: s.modelApplied, appliedEffort: s.appliedEffort, appliedContextWindow: s.appliedContextWindow, usageUsed: s.usageUsed || 0, usageSize: s.usageSize || 0, partialText: trimmed, tools: [...s.tools], liveSession });
+            return;
+          }
           s.settle?.({ status: 'ok', text, modelApplied: s.modelApplied, appliedEffort: s.appliedEffort, appliedContextWindow: s.appliedContextWindow, usageUsed: s.usageUsed || 0, usageSize: s.usageSize || 0, partialText: trimmed, tools: [...s.tools] });
           kill(s);
         })
@@ -750,6 +766,49 @@ function mapReply(req, reply) {
     return opt ? { outcome: { outcome: 'selected', optionId: opt.optionId } } : { outcome: { outcome: 'cancelled' } };
   }
   return { answer: r, response: r, text: r };
+}
+
+export function promptExistingAcpSession(s, followUpText, { timeoutMs = 180_000, stallTimeoutMs = 90_000 } = {}) {
+  if (!s || s.killed || !s.id || s.child?.exitCode != null || s.child?.signalCode != null) {
+    return Promise.resolve({ status: 'error', error: 'ACP live session is no longer active' });
+  }
+  if (s.keepAliveIdleTimer) { clearTimeout(s.keepAliveIdleTimer); s.keepAliveIdleTimer = null; }
+  s.text = '';
+  s.planFallbackText = '';
+  s.tools = [];
+  s.runningTools.clear();
+  s.pausedReq = null;
+  s.started = true;
+  s.startedAt = Date.now();
+  s.lastActivityAt = Date.now();
+  if (stallTimeoutMs !== undefined) s.stallTimeoutMs = stallTimeoutMs;
+  const outcome = armOutcome(s, timeoutMs);
+  armStall(s);
+  armMonitor(s);
+  request(s, 'session/prompt', { sessionId: s.id, prompt: [{ type: 'text', text: String(followUpText || '') }] })
+    .then(() => {
+      const trimmedText = s.text.trim();
+      const trimmedPlan = s.planFallbackText.trim();
+      const trimmed = trimmedText
+        ? (trimmedPlan && !trimmedText.includes(trimmedPlan) ? `${trimmedText}\n\n${trimmedPlan}` : trimmedText)
+        : trimmedPlan;
+      const text = trimmed || (s.tools.length ? `(brak tekstu; wykonane narzędzia: ${s.tools.join(', ')})` : '');
+      if (!text) {
+        s.settle?.(withProgress(s, { status: 'error', error: 'empty ACP follow-up response' }));
+        return;
+      }
+      const idleTimer = setTimeout(() => { if (!s.killed) kill(s, { graceful: true }); }, 120_000);
+      idleTimer.unref?.();
+      s.keepAliveIdleTimer = idleTimer;
+      s.settle?.({ status: 'ok', text, reusedSession: true, usageUsed: s.usageUsed || 0, usageSize: s.usageSize || 0, partialText: trimmed, tools: [...s.tools] });
+    })
+    .catch((e) => {
+      const msg = safe(s, e.message);
+      const reasonType = LIMIT_PATTERNS.test(msg) ? 'limit' : 'error';
+      const limitKind = reasonType === 'limit' ? (classifyLimit(msg) || 'limit') : undefined;
+      s.settle?.(withProgress(s, { status: 'error', reasonType, limitKind, error: `follow-up prompt failed: ${msg}` }));
+    });
+  return outcome;
 }
 
 export function resumeAcpSession(sessionId, decisionReply, timeoutMs) {
@@ -784,6 +843,7 @@ export function probeAcpHandshake(acpCfg, timeoutMs = 15000, route = null) {
       finished = true;
       clearTimeout(timer);
       try { child.stdin.end(); } catch { /* ignore */ }
+      killTreeForce(child.pid);
       try { child.kill(); } catch { /* ignore */ }
       resolve(r);
     };
@@ -807,6 +867,6 @@ export function probeAcpHandshake(acpCfg, timeoutMs = 15000, route = null) {
         if (m.id === 2) finish({ ok: Boolean(m.result?.sessionId), detail: 'initialize + session/new OK' });
       }
     });
-    wr({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: 'agyro', version: '3.0.0' } } });
+    wr({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: 'agyro', version: '3.2.0' } } });
   });
 }
