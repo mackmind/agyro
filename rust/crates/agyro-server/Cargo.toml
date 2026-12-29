@@ -1,0 +1,32 @@
+[package]
+name = "agyro-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "agyro"
+path = "src/main.rs"
+
+[dependencies]
+agyro-core = { path = "../agyro-core" }
+agyro-context = { path = "../agyro-context" }
+agyro-acp = { path = "../agyro-acp" }
+agyro-rest = { path = "../agyro-rest" }
+agyro-gate = { path = "../agyro-gate" }
+axum.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+indexmap.workspace = true
+chrono.workspace = true
+regex.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

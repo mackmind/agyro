@@ -1,7 +1,7 @@
 {
   "name": "agyro",
   "displayName": "agyro",
-  "version": "3.2.0",
+  "version": "4.0.1",
   "description": "ToS-compliant multi-provider MCP model router for Antigravity with adaptive/bandit routing, 3-state circuit breakers, Fast-Apply REST patches, Best-of-N worktree tournaments, and 3-layer Bugbot verification.",
   "logo": "assets/logo.svg",
   "author": {

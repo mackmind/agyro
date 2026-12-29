@@ -1,0 +1,23 @@
+[package]
+name = "agyro-gate"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+agyro-core = { path = "../agyro-core" }
+agyro-context = { path = "../agyro-context" }
+agyro-acp = { path = "../agyro-acp" }
+agyro-rest = { path = "../agyro-rest" }
+tokio.workspace = true
+futures-util.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+regex.workspace = true
+thiserror.workspace = true
+anyhow.workspace = true
+chrono.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

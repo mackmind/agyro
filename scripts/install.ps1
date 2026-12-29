@@ -105,6 +105,25 @@ foreach ($assetName in @('agyro-icon.svg', 'agyro-icon.png')) {
     }
 }
 
+# 4b. Copy native Rust release binaries (if built) into <installDir>/bin/
+$SourceRustRelease = Join-Path (Join-Path (Join-Path $RepoRoot 'rust') 'target') 'release'
+$TargetBin = Join-Path $ResolvedInstallDir 'bin'
+$NativeExePath = Join-Path $TargetBin 'agyro.exe'
+$UseNativeBinary = $false
+if (Test-Path -LiteralPath (Join-Path $SourceRustRelease 'agyro.exe')) {
+    New-Item -ItemType Directory -Force -Path $TargetBin | Out-Null
+    foreach ($exeName in @('agyro.exe', 'agyro-hook.exe', 'agyro-bridge.exe')) {
+        $srcExe = Join-Path $SourceRustRelease $exeName
+        if (Test-Path -LiteralPath $srcExe) {
+            Copy-Item -LiteralPath $srcExe -Destination (Join-Path $TargetBin $exeName) -Force
+        }
+    }
+    $UseNativeBinary = Test-Path -LiteralPath $NativeExePath
+    if ($UseNativeBinary) {
+        Write-Host "[agyro] Installed native Rust binaries into: $TargetBin"
+    }
+}
+
 # 5. Initialize models.json only if missing (never overwrite existing models.json)
 $TargetModels = Join-Path $ResolvedInstallDir 'models.json'
 $ExampleModels = Join-Path $ResolvedInstallDir 'models.example.json'

@@ -525,7 +525,7 @@ test('B4 & T1.2 server: clear_cooldown unblocks auth_expired and remove_route pr
     }), 'utf8');
     const srv = spawn(process.execPath, [path.join(ROOT, 'server.mjs')], {
       cwd: ROOT,
-      env: { ...process.env, SMART_ROUTER_CONFIG: tmpCfgPath, SMART_ROUTER_LEDGER: tmpLedger },
+      env: { ...process.env, AGYRO_CONFIG: '', SMART_ROUTER_CONFIG: tmpCfgPath, SMART_ROUTER_LEDGER: tmpLedger },
       windowsHide: true,
       stdio: ['pipe', 'pipe', 'pipe'],
     });
@@ -1142,7 +1142,7 @@ test('ACP permissionPolicy: turbo / edits_only / ask, per-tier override, and har
 
     const srv = spawn(process.execPath, [path.join(ROOT, 'server.mjs')], {
       cwd: ROOT,
-      env: { ...process.env, SMART_ROUTER_CONFIG: tmpCfgPath, SMART_ROUTER_LEDGER: tmpLedger },
+      env: { ...process.env, AGYRO_CONFIG: '', SMART_ROUTER_CONFIG: tmpCfgPath, SMART_ROUTER_LEDGER: tmpLedger },
       windowsHide: true,
       stdio: ['pipe', 'pipe', 'pipe'],
     });

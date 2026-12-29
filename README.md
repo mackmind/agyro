@@ -255,6 +255,25 @@ agyro/
 
 ## Verification & Tests
 
+### Native Rust Workspace (v4.0.1)
+
+The optional `rust/` Cargo workspace provides standalone Windows/cross-platform native binaries with ~6–7× faster cold start, deterministic Windows Job Object process-tree cleanup, and compile-time protocol validation while keeping full parity with the Node.js implementation (`router/*.mjs` remains available as a fallback):
+
+| Binary | Crate | Role |
+|--------|-------|------|
+| `agyro.exe` | `agyro-server` | Standalone stdio MCP router + embedded `app.html` UI (12 tools, 2 resources) |
+| `agyro-hook.exe` | `agyro-hook` | Fast `PreToolUse` `safety-guard`, `mnemon` hook, and `run-brightdata` wrapper |
+| `agyro-bridge.exe` | `agyro-bridge` | Secret-free stdio ↔ Streamable HTTP/SSE MCP bridge |
+
+```bash
+cd rust
+cargo build --release --workspace
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+```
+
+### Node.js Test Suites
+
 ```bash
 node router/test/selftest.mjs
 node --test router/test/router-v2.test.mjs

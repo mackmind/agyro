@@ -12,3 +12,5 @@ models.json
 mcp_oauth_tokens.json
 config.json
 .serena/
+rust/target/
+.agents/

@@ -180,6 +180,9 @@ function startServer(configPath) {
   const child = spawn(process.execPath, [SERVER], {
     env: {
       ...process.env,
+      // AGYRO_CONFIG (set by the desktop/plugin host) wins over SMART_ROUTER_CONFIG
+      // in server.mjs; blank it so the isolated test config is actually used.
+      AGYRO_CONFIG: '',
       SMART_ROUTER_CONFIG: configPath,
       SMART_ROUTER_LEDGER: path.join(path.dirname(configPath), 'selftest-usage-ledger.jsonl'),
     },

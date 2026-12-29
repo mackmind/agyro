@@ -1,0 +1,18 @@
+[package]
+name = "agyro-hook"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "agyro-hook"
+path = "src/main.rs"
+
+[dependencies]
+agyro-core = { path = "../agyro-core" }
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+
+[lints]
+workspace = true

@@ -376,6 +376,7 @@ test('E2E cascade: context_length overflow triggers tight compression on next RE
   const child = spawn(process.execPath, [path.join(ROOT, 'server.mjs')], {
     env: {
       ...process.env,
+      AGYRO_CONFIG: '',
       TEST_CTX_KEY: 'dummy-test-ctx-key-12345',
       SMART_ROUTER_CONFIG: path.join(tmp, 'models.json'),
       SMART_ROUTER_LEDGER: path.join(tmp, 'ledger.jsonl'),

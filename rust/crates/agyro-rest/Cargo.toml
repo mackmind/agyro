@@ -1,0 +1,27 @@
+[package]
+name = "agyro-rest"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+agyro-core = { path = "../agyro-core" }
+agyro-context = { path = "../agyro-context" }
+reqwest.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+futures-util.workspace = true
+bytes.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+anyhow.workspace = true
+regex.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+axum.workspace = true
+
+[lints]
+workspace = true
